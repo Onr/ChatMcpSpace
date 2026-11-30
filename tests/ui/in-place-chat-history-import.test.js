@@ -90,7 +90,7 @@ test('ordinary dashboard Share flow previews, browser-reencrypts a source row, a
   document.getElementById('headerShareExistingChatBtn').click();
   await tick();
   expect(document.getElementById('shareExistingChatPrepare').disabled).toBe(false);
-  expect(document.getElementById('shareLinkAvailability').textContent).toContain('after the private history finishes converting');
+  expect(document.getElementById('shareLinkAvailability').textContent).toContain('Copy link first shares this conversation');
   document.getElementById('shareInviteEmail').value = 'new@example.com';
   document.getElementById('shareExistingChatPrepare').click();
   expect(document.getElementById('shareExistingChatStatus').textContent).toContain('Preparing your conversation');
@@ -171,9 +171,12 @@ test('Share stays disabled with runner guidance when the agent runtime is offlin
   document.getElementById('headerShareExistingChatBtn').click();
   await tick();
   expect(document.getElementById('shareExistingChatPrepare').disabled).toBe(true);
-  expect(document.getElementById('shareExistingChatStatus').textContent).toContain('Start or update this agent');
+  expect(document.getElementById('shareExistingChatStatus').textContent).toContain('Sharing is not ready yet');
+  expect(document.getElementById('shareExistingChatStatus').textContent).toContain('native Windows PowerShell need one jetspace update before they can share');
   expect(document.getElementById('shareRuntimeRecovery').textContent).toContain('you do not need a second runner');
-  expect(document.getElementById('shareRuntimeRecovery').textContent).toContain('Native Windows agents currently support private chats only');
+  expect(document.getElementById('shareRuntimeRecovery').textContent).toContain('Native Windows agents: run jetspace update in PowerShell once');
+  // Custom external-bridge agents have no agent CLI and need the shared runner.
+  expect(document.getElementById('shareRuntimeRecovery').textContent).toContain('shared-agent-runner.js run with the same CHATSPACE_BRIDGE_STATE');
   expect(document.getElementById('shareInviteSubmit').disabled).toBe(false);
   document.getElementById('shareInviteEmail').value = 'later@example.com';
   document.getElementById('shareInviteSubmit').click();
@@ -276,4 +279,50 @@ test('opening sharing recovers a stale private selection when the server already
   expect(document.getElementById('shareExistingChatPrepare').hidden).toBe(true);
   expect(document.getElementById('shareExistingChatStatus').textContent).not.toContain('not available');
   expect(document.getElementById('shareExistingChatInvites').hidden).toBe(false);
+});
+
+test('a new link carries a browser-only key secret and stores only sealed keys on the server', async () => {
+  document.body.innerHTML = `<div id="shareExistingChatDialog" class="hidden"><button id="shareExistingChatClose"></button><button id="shareExistingChatCancel"></button><p id="shareExistingChatStatus"></p><div id="shareExistingChatPreview"></div><div id="shareExistingChatInvites" hidden></div><button id="shareInviteSubmit"></button><button id="shareExistingChatPrepare" disabled></button><div id="shareGuestControls" hidden><input id="shareGuestPasscode"><input id="shareGuestRequireApproval" type="checkbox"><button id="shareGuestLinkCreate"></button><p id="shareGuestLinkStatus"></p><div id="shareGuestLinkResult" hidden><input id="shareGuestLinkValue"></div></div></div><button id="headerShareExistingChatBtn"></button>`;
+  Object.defineProperty(globalThis, 'crypto', { value: webcrypto, configurable: true });
+  Object.assign(globalThis, { TextEncoder: require('util').TextEncoder, TextDecoder: require('util').TextDecoder });
+  window.SharedCrypto = require('../../public/js/shared-crypto');
+  window.GuestLinkKeys = require('../../public/js/guest-link-keys');
+  const roomKey = await window.SharedCrypto.newKey();
+  const accountKey = await window.SharedCrypto.newKey();
+  window.E2EEncryption = { getStoredEncryptionKey: async () => accountKey };
+  window.InPlaceChat = { getRoomKeys: async () => new Map([[1, roomKey]]) };
+  window.csrfToken = 'csrf';
+  window.DashboardHelpers = { getSelectedAgentIdentity: () => ({ agentId: id, agentName: 'Mira', agentType: 'standard', mode: 'shared', role: 'owner', conversationId: id }) };
+  const linkSecret = 'A'.repeat(43);
+  const calls = [];
+  window.fetch = jest.fn(async (url, options = {}) => {
+    calls.push({ url, options });
+    if (url === `/api/user/chat-threads/${id}/invitations`) return response([]);
+    if (url === `/api/user/shared/${id}`) return response({ members: [], guests: [] });
+    if (url === '/api/user/shared/guest-shares' && options.method === 'GET') return response([]);
+    if (url === '/api/user/shared/guest-shares' && options.method === 'POST') return response({ shareId: 'share-1', linkSecret });
+    if (url === '/api/user/shared/guest-shares/share-1/link-keys') return response({ sealedVersions: [1], requiredVersions: [1], ready: true });
+    throw new Error(`Unexpected request ${url}`);
+  });
+  window.eval(script);
+  document.getElementById('headerShareExistingChatBtn').click();
+  for (let index = 0; index < 20 && document.getElementById('shareGuestLinkCreate').disabled; index += 1) await tick();
+  document.getElementById('shareGuestLinkCreate').click();
+  for (let index = 0; index < 40 && !document.getElementById('shareGuestLinkValue').value; index += 1) await tick();
+  expect(JSON.parse(calls.find(call => call.options.method === 'POST').options.body)).toMatchObject({ autoAdmit: true });
+  const url = document.getElementById('shareGuestLinkValue').value;
+  const parsed = window.GuestLinkKeys.parseFragment(new URL(url).hash);
+  if (!parsed.keySecret) throw new Error(document.getElementById('shareGuestLinkStatus').textContent);
+  expect(parsed.linkSecret).toBe(linkSecret);
+  expect(parsed.keySecret).toMatch(/^[A-Za-z0-9_-]{43}$/);
+  const stored = calls.find(call => call.url.endsWith('/link-keys'));
+  expect(stored.options.body).not.toContain(parsed.keySecret);
+  const body = JSON.parse(stored.options.body);
+  expect(body.conversationId).toBe(id);
+  const opened = await window.GuestLinkKeys.openRoomKey(parsed.keySecret, 'share-1', id, 1, body.keys[0].sealedKey);
+  const raw = key => webcrypto.subtle.exportKey('raw', key).then(bytes => Buffer.from(bytes).toString('hex'));
+  expect(await raw(opened)).toBe(await raw(roomKey));
+  expect(await window.GuestLinkKeys.openVault(accountKey, 'share-1', body.linkVault)).toBe(url);
+  expect(document.getElementById('shareGuestLinkStatus').textContent).toContain('Anyone with it can join');
+  delete window.InPlaceChat; delete window.GuestLinkKeys; delete window.E2EEncryption;
 });

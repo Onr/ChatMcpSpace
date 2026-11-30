@@ -48,6 +48,12 @@ when the owner wants recipients to collaborate. Show who can read the room,
 including the owner. Existing shared history requires explicit owner selection;
 private history is never included automatically.
 
+The owner decides whether people who join can read earlier messages (**Show
+earlier messages to people who join** in the Share panel). The owner sees every
+message and every agent reply, and can send a note that only the agent sees
+(**Only agent** next to Send). See "Sharing rules" in
+[SHARED_CONVERSATIONS.md](SHARED_CONVERSATIONS.md) for how each rule is enforced.
+
 A forwarded link (and password, when enabled) grants access to its holder.
 Passwords restrict entry; they do not verify who the recipient is. Use separate
 links for recipients when independent revocation matters.

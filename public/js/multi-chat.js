@@ -246,7 +246,16 @@
         return parts.length === 3 && parts.every(p => /^[A-Za-z0-9+/=]+$/.test(p));
     }
 
-    async function tryDecrypt(content) {
+    async function tryDecrypt(content, message = null) {
+        // Messages with another account's agent open with the key the user's
+        // own agent handed over.
+        if (window.E2EEncryption?.isAgentLinkMessage?.(message)) {
+            const opened = await window.E2EEncryption.decryptAgentLinkMessage?.(content, message);
+            if (opened?.key && message.attachments?.length) {
+                message.attachments = message.attachments.map(file => ({ ...file, decryptKey: opened.key }));
+            }
+            return opened?.content ?? null;
+        }
         const key = window.DashboardHelpers?.getEncryptionKey?.();
         if (!key || !window.E2EEncryption) return null;
         try {
@@ -506,7 +515,7 @@
                 <div class="flex items-center gap-2 ml-auto">
                     <!-- Agent Config Button -->
                     <div class="relative chat-tile__config-container shrink max-w-[140px] sm:max-w-none">
-                        <button type="button" class="chat-tile__config-btn px-2.5 py-1.5 rounded-lg bg-slate-800/80 border border-slate-700/50 hover:bg-slate-700/80 hover:border-slate-600 transition flex items-center gap-1.5 group w-full" title="Agent Configuration">
+                        <button type="button" class="chat-tile__config-btn px-2.5 py-1.5 rounded-lg bg-slate-800/80 border border-slate-700/50 hover:bg-slate-700/80 hover:border-slate-600 transition flex items-center gap-1.5 group w-full" title="Agent Configuration (Alt+M or Ctrl+.)">
                             <div class="flex items-center gap-1 text-[10px] overflow-hidden whitespace-nowrap">
                                 <span class="chat-tile__config-provider text-emerald-400 font-medium truncate shrink">-</span>
                                 <span class="text-slate-600 shrink-0">|</span>
@@ -1143,6 +1152,14 @@
             try {
                 await ensureProviderModelsLoaded();
                 const res = await fetch(`/dashboard/config?agentName=${encodeURIComponent(agentName)}`);
+                if (res.status === 404 && configContainer) {
+                    // Not one of this account's agents (for example a chat shared
+                    // by someone else): only its owner may see or change settings.
+                    configDropdown?.classList.add('hidden');
+                    configContainer.hidden = true;
+                    configContainer.style.display = 'none';
+                    return;
+                }
                 if (!res.ok) throw new Error('Failed to load config');
                 const data = await res.json();
                 const config = data.config || {};
@@ -1215,6 +1232,17 @@
         document.addEventListener('click', (e) => {
             if (configDropdown && !configDropdown.classList.contains('hidden') && !configBtn.contains(e.target) && !configDropdown.contains(e.target)) {
                 configDropdown.classList.add('hidden');
+            }
+        });
+
+        document.addEventListener('keydown', (e) => {
+            if (e.key === 'Escape' && configDropdown && !configDropdown.classList.contains('hidden')) {
+                const focusWasInDropdown = configDropdown.contains(document.activeElement) || e.target === configBtn;
+                e.preventDefault();
+                configDropdown.classList.add('hidden');
+                if (focusWasInDropdown) {
+                    panelEl.querySelector('.chat-tile__textarea')?.focus();
+                }
             }
         });
 
@@ -1744,6 +1772,18 @@
                 return;
             }
             const data = await res.json();
+            const msgArea = getTileMessagesEl(agentId);
+            const pending = msgArea?.querySelectorAll('[data-locked-peer-message]');
+            if (pending?.length) {
+                const byId = new Map(tile.cache.map(m => [m.messageId, m]));
+                await window.E2EEncryption.refreshDmOwnerCopies(Array.from(pending, el => byId.get(el.dataset.lockedPeerMessage)));
+                for (const el of pending) {
+                    const m = byId.get(el.dataset.lockedPeerMessage);
+                    if (!m) continue;
+                    const content = await tryDecrypt(m.content, m);
+                    if (content !== null && el.isConnected) el.replaceWith(createTileMessageEl({ ...m, content }));
+                }
+            }
             const newMsgs = data.messages || [];
             tile.serverPollDelayMs = window.DashboardHelpers?.getServerPollDelayMs?.(
                 res,
@@ -1863,7 +1903,7 @@
             let isEncryptedPlaceholder = false;
 
             if (message.encrypted || looksEncrypted(content)) {
-                const decrypted = await tryDecrypt(content);
+                const decrypted = await tryDecrypt(content, message);
                 if (decrypted !== null) {
                     content = decrypted;
                 } else {
@@ -1881,7 +1921,7 @@
             const allDecrypted = await Promise.all(tile.cache.map(async (m) => {
                 let text = m.content || '';
                 if (m.encrypted || looksEncrypted(text)) {
-                    const dec = await tryDecrypt(text);
+                    const dec = await tryDecrypt(text, m);
                     text = dec || '';
                 }
                 return { ...m, _decryptedText: text };
@@ -1918,7 +1958,10 @@
         const isDm = message.type === 'agent_dm_sent' || message.type === 'agent_dm_received';
 
         let contentHtml;
-        if (message.isEncryptedPlaceholder) {
+        if (message.isEncryptedPlaceholder && window.E2EEncryption?.isAgentLinkMessage?.(message)) {
+            wrapper.dataset.lockedPeerMessage = message.messageId;
+            contentHtml = `<span class="chat-tile__encrypted">🔐 Message with another account's agent — opens by itself once your agent is updated and running</span>`;
+        } else if (message.isEncryptedPlaceholder) {
             contentHtml = `<span class="chat-tile__encrypted">🔐 Encrypted — set password to view</span>`;
         } else {
             // Check if it's a rich message. If so, render a placeholder instead of raw JSON.
@@ -2155,11 +2198,17 @@
             copyButton.addEventListener('click', async (e) => {
                 e.stopPropagation();
                 try {
-                    await navigator.clipboard.writeText(copyReadyContent);
+                    const copied = window.writeTextToClipboard
+                        ? await window.writeTextToClipboard(copyReadyContent)
+                        : false;
+                    if (!copied) throw new Error('Clipboard write was not permitted');
                     copyButton.classList.add('copied');
                     setTimeout(() => copyButton.classList.remove('copied'), 1500);
                 } catch (err) {
                     console.error('[MultiChat] Copy failed:', err);
+                    if (typeof showErrorMessage === 'function') {
+                        showErrorMessage('Failed to copy. Please select the message text and copy it manually.');
+                    }
                 }
             });
             utilities.appendChild(copyButton);

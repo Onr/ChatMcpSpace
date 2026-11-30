@@ -15,7 +15,7 @@ function context(status = 'active') {
     capabilities: { read: status === 'active', send: status === 'active' }
   };
 }
-function mount({ pending = false, activateOnRoom = false, delayRoom = false, includeQuestion = false, longHistory = false, scrollArea = false, runtime = null } = {}) {
+function mount({ pending = false, activateOnRoom = false, delayRoom = false, includeQuestion = false, longHistory = false, scrollArea = false, runtime = null, noIdentity = false } = {}) {
   document.body.innerHTML = '<div id="dashboardRoot" data-user-id="viewer-one" data-display-name="Viewer"></div>';
   if (scrollArea) document.body.insertAdjacentHTML('beforeend', '<div id="conversationArea"></div>');
   Object.defineProperty(window, 'crypto', { configurable: true, value: webcrypto });
@@ -24,6 +24,7 @@ function mount({ pending = false, activateOnRoom = false, delayRoom = false, inc
   window.getStoredEncryptionKey = jest.fn().mockResolvedValue('account-key');
   window.SharedCrypto = {
     identity: jest.fn().mockResolvedValue({ publicKey: {}, privateKey: {} }),
+    deviceKey: jest.fn().mockResolvedValue('browser-sharing-key'),
     privateKey: jest.fn().mockResolvedValue('private-key'),
     unwrap: jest.fn().mockResolvedValue('conversation-key'),
     decrypt: jest.fn(async (_key, payload) => payload),
@@ -53,7 +54,8 @@ function mount({ pending = false, activateOnRoom = false, delayRoom = false, inc
     const url = String(requestUrl).replace(/\/messages\?before=9223372036854775807&limit=200/, '/messages?after=0');
     calls.push({ url, options });
     if (url.includes('/message-status?')) return response([]);
-    if (url === '/api/user/shared/identity') return response({ private_key: { v: 1 } });
+    if (url === '/api/user/shared/identity' && options.method === 'PUT') return response({ private_key: { v: 1 } });
+    if (url === '/api/user/shared/identity') return response(noIdentity ? null : { private_key: { v: 1 } });
     if (url === '/api/user/shared/room-one') {
       if (delayRoom) {
         markRoomStarted();
@@ -156,6 +158,28 @@ test('quoted replies persist their reference without copying the original messag
   expect(body.replyTo).toEqual(['message-agent']);
   expect(body.payload).not.toHaveProperty('reply');
   expect(result.messages.find(message => message.messageId === body.id).reply).toMatchObject({ messageId: 'message-agent', text: 'Welcome' });
+});
+
+test('only the owner can send a note just for the agent, and it is labeled private', async () => {
+  const { calls, messages } = mount();
+  messages.push({ id: 'owner-note', seq: 3, conversation_id: 'room-one', sender_user_id: 'owner-one', display_name: 'Owner', kind: 'message',
+    recipient_principals: [{ kind: 'user', id: 'owner-one' }], payload: { text: 'Be brief with guests' }, key_version: 1, created_at: '2026-01-01T00:01:30.000Z' });
+  const timeline = await window.InPlaceChat.loadTimeline();
+  expect(timeline.find(message => message.messageId === 'owner-note')).toMatchObject({ sharedAgentOnly: true, sharedAudienceLabel: 'you and the agent only' });
+  expect(timeline.find(message => message.messageId === 'message-agent')).toMatchObject({ sharedAgentOnly: false, sharedAudienceLabel: 'Owner only' });
+  // A participant's "agent only" request is ignored rather than sent.
+  await window.InPlaceChat.sendMessage('Participant text', [], { agentOnly: true });
+  const post = calls.find(({ url, options }) => url === '/api/user/shared/room-one/messages' && options.method === 'POST');
+  expect(JSON.parse(post.options.body)).not.toHaveProperty('audience');
+});
+
+test('the owner\'s "Only agent" message is sent as a note for the agent', async () => {
+  const { calls } = mount();
+  document.getElementById('dashboardRoot').dataset.userId = 'owner-one';
+  await window.InPlaceChat.loadTimeline();
+  await window.InPlaceChat.sendMessage('Owner note', [], { agentOnly: true });
+  const post = calls.find(({ url, options }) => url === '/api/user/shared/room-one/messages' && options.method === 'POST');
+  expect(JSON.parse(post.options.body).audience).toEqual({ mode: 'agent' });
 });
 
 test('owner keeps private history in the regular shared timeline without changing its shared read cursor', async () => {
@@ -698,4 +722,20 @@ test('phone owner history keeps a small first page and reaches older private row
     expect(params.get('offset')).toBe('30');
     expect(params.get('boundary')).toBe('2026-01-01');
   } finally { Object.defineProperty(window, 'innerWidth', { configurable: true, value: width }); }
+});
+
+
+test('a new sharing key is never sealed with a browser-only key, so any browser with the password can open it', async () => {
+  const fixture = mount({ noIdentity: true });
+  window.getStoredEncryptionKey.mockResolvedValue(null);
+  await expect(window.InPlaceChat.ensureIdentity()).rejects.toMatchObject({ code: 'ENCRYPTION_LOCKED' });
+  expect(window.SharedCrypto.deviceKey).not.toHaveBeenCalled();
+  expect(window.SharedCrypto.identity).not.toHaveBeenCalled();
+  expect(fixture.calls.some(call => call.url === '/api/user/shared/identity' && call.options.method === 'PUT')).toBe(false);
+  window.getStoredEncryptionKey.mockResolvedValue('account-key');
+  await window.InPlaceChat.ensureIdentity();
+  expect(window.SharedCrypto.identity).toHaveBeenCalledWith('account-key', 'user:viewer-one');
+  const registration = fixture.calls.find(call => call.url === '/api/user/shared/identity' && call.options.method === 'PUT');
+  expect(registration).toBeDefined();
+  expect(JSON.parse(registration.options.body).privateKey).toEqual({});
 });

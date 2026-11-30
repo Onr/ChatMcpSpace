@@ -31,9 +31,36 @@
     }
   }
 
+  // #<linkSecret> (owner approves each person) or #<linkSecret>.<keySecret>
+  // (joins by itself; keySecret never leaves this browser).
+  function invite() {
+    const match = /^#?([A-Za-z0-9_-]{43})(?:\.([A-Za-z0-9_-]{43}))?$/.exec(root.location.hash || '');
+    return match ? { linkSecret: match[1], keySecret: match[2] || null } : null;
+  }
+  const keyStorageName = shareId => `guest-link-key:${shareId}`;
+  function rememberKeySecret(shareId, keySecret) {
+    try { if (keySecret) sessionStorage.setItem(keyStorageName(shareId), keySecret); } catch (_) { /* Joining still works this visit. */ }
+  }
+  function storedKeySecret(shareId) {
+    try { return sessionStorage.getItem(keyStorageName(shareId)); } catch (_) { return null; }
+  }
+  // Open the link's sealed keys and join every room it covers. Returns the
+  // refreshed workspace, or the given one when nothing changed.
+  async function joinWithLink(shareId, keySecret, workspace, identity) {
+    if (!keySecret || !root.GuestLinkKeys || !workspace?.rooms?.some(room => room.status !== 'active')) return workspace;
+    try {
+      const result = await root.GuestLinkKeys.joinRooms({ keySecret, shareId, rooms: workspace.rooms, publicKey: identity.publicKey, request });
+      if (result.waiting) status.textContent = 'Almost there. The owner needs to open this chat once before you can read it. Reload this page a little later.';
+      return result.joined ? await request('/workspace') : workspace;
+    } catch (error) {
+      status.textContent = `Could not open this chat with the link: ${error.message}`;
+      return workspace;
+    }
+  }
+
   function updateJoinAvailability() {
     const button = form.querySelector('button[type="submit"]');
-    const hasInvite = /^[A-Za-z0-9_-]{43}$/.test(root.location.hash.slice(1));
+    const hasInvite = Boolean(invite());
     if (button) button.disabled = !hasInvite;
     if (!hasInvite && !activeSession && !status.textContent.includes('original invitation link')) {
       status.textContent = `${status.textContent ? status.textContent + ' ' : ''}Open the original invitation link to join again.`;
@@ -80,7 +107,9 @@
       body: { publicKey: identity.publicKey }
     });
     if (!identityResponse) throw new Error('Encrypted guest identity could not be registered');
-    const workspace = await request('/workspace');
+    const keySecret = invite()?.keySecret || null;
+    rememberKeySecret(responseData.share.shareId, keySecret);
+    const workspace = await joinWithLink(responseData.share.shareId, keySecret, await request('/workspace'), identity);
     root.history.replaceState(null, '', root.location.pathname + root.location.search);
     await startSession(activeSession, workspace, identity);
   }
@@ -129,8 +158,8 @@
 
   form.addEventListener('submit', async event => {
     event.preventDefault();
-    const linkSecret = root.location.hash.slice(1);
-    if (!/^[A-Za-z0-9_-]{43}$/.test(linkSecret)) {
+    const linkSecret = invite()?.linkSecret;
+    if (!linkSecret) {
       status.textContent = 'This guest link is missing or invalid.';
       return;
     }
@@ -166,8 +195,8 @@
   // Signed-in visitors ask with their account; the owner approves in the Share panel.
   document.getElementById('guestAccountRequestButton')?.addEventListener('click', async event => {
     const button = event.currentTarget;
-    const linkSecret = root.location.hash.slice(1);
-    if (!/^[A-Za-z0-9_-]{43}$/.test(linkSecret)) {
+    const linkSecret = invite()?.linkSecret;
+    if (!linkSecret) {
       status.textContent = 'This guest link is missing or invalid.';
       return;
     }
@@ -209,8 +238,8 @@
   (async () => {
     updateJoinAvailability();
     if (root.location.hash) {
-      const linkSecret = root.location.hash.slice(1);
-      if (!/^[A-Za-z0-9_-]{43}$/.test(linkSecret)) return;
+      const linkSecret = invite()?.linkSecret;
+      if (!linkSecret) return;
       try {
         const response = await fetch('/api/guest/preview', {
           method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' },
@@ -234,12 +263,18 @@
         if (title) title.textContent = asking ? `Ask ${ownerName} for access` : `Join ${agentName}`;
         if (description) description.textContent = asking
           ? `${ownerName} decides who can chat with ${agentName}. Send a request; you can start once they approve. The owner can read messages in this chat.`
-          : 'You can read this conversation and shared files, message the agent, and talk with other participants. The owner can read messages in this chat.';
+          : (invite()?.keySecret && !preview.requiresCode
+            ? 'Type your name and start chatting. No account needed. The owner can read messages in this chat.'
+            : 'You can read this conversation and shared files, message the agent, and talk with other participants. The owner can read messages in this chat.');
         form.querySelectorAll('[data-request-only]').forEach(node => { node.hidden = !asking; });
         const joinLabel = form.querySelector('[data-join-label]');
         if (joinLabel) joinLabel.textContent = asking ? 'Send request' : 'Join chat';
         if (accountPanel) accountPanel.hidden = !preview.accountRequests;
-        status.textContent = preview.requiresCode ? 'This guest link also needs a separate guest access code.' : 'No guest access code is required for this link.';
+        const passwordField = document.getElementById('guestPassword');
+        const passwordLabel = form.querySelector('label[for="guestPassword"]');
+        if (passwordField) { passwordField.hidden = !preview.requiresCode; passwordField.required = Boolean(preview.requiresCode); }
+        if (passwordLabel) passwordLabel.hidden = !preview.requiresCode;
+        status.textContent = preview.requiresCode ? `Enter the password ${ownerName} gave you.` : '';
       } catch (_) {
         status.textContent = 'Invitation details could not load. You can still try joining this chat.';
       }
@@ -249,7 +284,9 @@
       const session = await request('/session');
       const workspace = await request('/workspace');
       const identity = await root.GuestCrypto.ensureIdentity(session.share.shareId, session.guest.guestId);
-      await startSession({ csrfToken: cookie('guest_csrf'), share: session.share, guestId: session.guest.guestId }, workspace, identity);
+      activeSession = { csrfToken: cookie('guest_csrf'), share: session.share, guestId: session.guest.guestId };
+      const joined = await joinWithLink(session.share.shareId, storedKeySecret(session.share.shareId), workspace, identity);
+      await startSession(activeSession, joined, identity);
     } catch (_) {
       // No active guest session is the normal state on a fresh visit.
     }

@@ -17,7 +17,11 @@
   const retryButton = document.getElementById('shareExistingChatRetry');
   const sharingSwitch = document.getElementById('agentSharingSwitch');
   const sharingSwitchRow = document.getElementById('agentSharingSwitchRow');
+  const historyRow = document.getElementById('shareHistoryRow');
+  const historyToggle = document.getElementById('shareHistoryToggle');
   let sharingEnabled = false;
+  // Chosen before the chat is shared; applied as soon as sharing completes.
+  let wantedShareHistory = true;
   let captured = null;
   let preview = null;
   let busy = false;
@@ -51,7 +55,7 @@
     if (!linkAvailability) return;
     linkAvailability.hidden = Boolean(isShared);
     linkAvailability.textContent = isShared ? ''
-      : 'Guest link options appear here after the private history finishes converting. You can invite an account by email now; the invitation is sent when sharing completes.';
+      : 'Copy link first shares this conversation (its history is re-encrypted in this browser), then copies the link. You can also invite an account by email; the invitation is sent when sharing completes.';
   }
 
   async function toggleSharing() {
@@ -77,6 +81,28 @@
     } catch (error) {
       if (isCurrent(epoch, conversationId)) { renderSharingSwitch(previous); status.textContent = error.message; }
     } finally { busy = false; }
+  }
+
+  async function saveShareHistory(value) {
+    if (captured?.mode !== 'shared' || captured.role !== 'owner') { wantedShareHistory = value; return; }
+    const epoch = dialogEpoch, conversationId = captured.conversationId;
+    if (historyToggle) historyToggle.disabled = true;
+    try {
+      const response = await sessionFetch(`/api/user/shared/${encodeURIComponent(conversationId)}/sharing`, {
+        method: 'PUT', credentials: 'same-origin', headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': root.csrfToken || '' },
+        body: JSON.stringify({ shareHistory: value })
+      });
+      const result = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(result.error?.message || 'Could not change history visibility. Please retry.');
+      if (!isCurrent(epoch, conversationId)) return;
+      wantedShareHistory = result.shareHistory !== false;
+      status.textContent = wantedShareHistory ? 'People you share with can read the earlier messages.'
+        : 'People you share with now only see messages sent after they joined.';
+    } catch (error) {
+      if (isCurrent(epoch, conversationId)) status.textContent = error.message;
+    } finally {
+      if (historyToggle && isCurrent(epoch, conversationId)) { historyToggle.checked = wantedShareHistory; historyToggle.disabled = false; }
+    }
   }
 
   function openImportDb() {
@@ -155,6 +181,8 @@
     if (custom) custom.hidden = preset?.value !== 'custom';
     const save = document.getElementById('shareGuestLimitsSave');
     if (save) save.hidden = !shareActive;
+    const savePassword = document.getElementById('shareGuestPasswordSave');
+    if (savePassword) savePassword.hidden = !shareActive;
   }
   // Returns { expiresAt, maxMessages } with null meaning "no limit", or null
   // after reporting an invalid value.
@@ -176,7 +204,8 @@
     return { expiresAt, maxMessages, accessMode };
   }
   function describeLimits(share) {
-    const parts = [share.access_mode === 'request' ? 'request link' : 'join link'];
+    const parts = [share.access_mode === 'request' ? 'request link' : share.auto_admit ? 'anyone with the link can join' : 'you approve each person'];
+    if (share.hasPassword) parts.push('password set');
     parts.push(share.expires_at ? `open until ${new Date(share.expires_at).toLocaleString()}` : 'no time limit');
     parts.push(share.max_messages ? `${share.max_messages} messages per guest` : 'no message limit');
     return parts.join(', ');
@@ -246,6 +275,9 @@
     if (title) title.textContent = captured?.agentName ? `Share ${captured.agentName}` : 'Share this conversation';
     preview = null;
     if (sharingSwitchRow) sharingSwitchRow.hidden = !captured || captured.role !== 'owner' || captured.agentType === 'news_feed';
+    if (historyRow) historyRow.hidden = !captured || captured.role !== 'owner' || captured.agentType === 'news_feed';
+    wantedShareHistory = true;
+    if (historyToggle) { historyToggle.checked = true; historyToggle.disabled = false; }
     renderSharingSwitch(false, true);
     if (!captured || captured.agentType === 'news_feed') {
       status.textContent = 'Select one of your private agent conversations to share it.';
@@ -395,7 +427,7 @@
           ? 'This conversation contains files that cannot be converted. No history has been moved.'
           : 'Pending private scheduled messages must be delivered or canceled before sharing. No history has been moved.';
       } else if (preview.runtimeReady === false && context.state !== 'preparing') {
-        status.textContent = 'Start or update this agent on its computer to enable sharing. Your history is still private; invitations will be sent after sharing is ready.';
+        status.textContent = 'Sharing is not ready yet. Keep this agent running on its computer (or start it there). Agents installed with native Windows PowerShell need one jetspace update before they can share. Your history stays private, and invitations are sent once sharing is ready.';
         const help = document.createElement('details');
         help.id = 'shareRuntimeRecovery';
         help.className = 'rounded-xl border border-slate-700 p-3 text-sm text-slate-300';
@@ -403,10 +435,14 @@
         const summary = document.createElement('summary');
         summary.textContent = 'Connect this agent';
         const instructions = document.createElement('p');
-        instructions.textContent = 'On the computer where this agent is installed, update its scripts using the existing agent CLI, then restart it. Current Linux/macOS and WSL agents connect sharing automatically; you do not need a second runner. Keep its original project folder. Native Windows agents currently support private chats only; use WSL for sharing.';
+        instructions.textContent = 'On the computer where this agent is installed, update its scripts using the existing agent CLI, then restart it. Current Linux/macOS and WSL agents connect sharing automatically; you do not need a second runner. Keep its original project folder. Native Windows agents: run jetspace update in PowerShell once; it restarts running agents with sharing on. In shared chats they can send files if file edits were allowed during setup.';
+        // Custom external-bridge agents have no agent CLI: the plain bridge
+        // listener never registers a shared runtime, so it needs the runner.
+        const bridgeInstructions = document.createElement('p');
+        bridgeInstructions.textContent = 'Custom external-bridge agents (Hermes, OpenClaw or your own runtime): "Online" from external-agent-bridge.js run covers private chats only. Stop that listener and start shared-agent-runner.js run with the same CHATSPACE_BRIDGE_STATE and an HTTP profile, as described in the shared conversations guide (/api/agent/shared-guide).';
         const retry = document.createElement('p');
         retry.textContent = 'Once the agent is running, press Try again here. If startup fails, keep its error text for troubleshooting.';
-        help.append(summary, instructions, retry);
+        help.append(summary, instructions, bridgeInstructions, retry);
         status.after(help);
         if (retryButton) retryButton.hidden = false;
       } else {
@@ -414,6 +450,7 @@
           ? `Saved preparation: ${activeImport?.importedItems || 0} of ${activeImport?.expectedItems || 0} messages converted. Resume here; your history remains private until completion.`
           : 'Review the source scope before converting. Your private history is read and re-encrypted in this browser.';
         renderLinkAvailability(false);
+        if (guestControls) guestControls.hidden = false;
         prepareButton.disabled = false;
         renderSharingSwitch(false);
         if (context.state === 'preparing') prepareButton.textContent = 'Resume preparation';
@@ -443,6 +480,8 @@
         const details = await roomResponse.json();
         if (!isCurrent(epoch, conversationId)) return;
         renderSharingSwitch(details.room?.sharing_enabled !== false);
+        wantedShareHistory = details.room?.share_history !== false;
+        if (historyToggle) historyToggle.checked = wantedShareHistory;
         if (details.room?.sharing_enabled === false) status.textContent = 'Sharing is off. Turn it on to restore access for invited people and guests.';
         const rosterHeading = document.createElement('p');
         rosterHeading.className = 'font-semibold text-slate-200';
@@ -660,11 +699,14 @@
     if (!hint) return;
     const hasLink = Boolean(document.getElementById('shareGuestLinkValue')?.value);
     const asking = document.getElementById('shareGuestAccessMode')?.value === 'request';
+    const approving = Boolean(document.getElementById('shareGuestRequireApproval')?.checked);
+    const keyed = Boolean(root.GuestLinkKeys?.parseFragment(document.getElementById('shareGuestLinkValue')?.value.split('#')[1] || '')?.keySecret);
     hint.textContent = hasLink ? (asking
       ? 'People who open the link are asked to send you a request, with or without an account. You approve each one before they can see or send messages.'
-      : 'Anyone with the link can ask to join, even without an account. You approve each guest before they can see or send messages.')
+      : keyed && !approving ? 'Anyone with the link can join and chat. No account needed. Add a password below if you want one more check.'
+        : 'Anyone with the link can ask to join, even without an account. You approve each guest before they can see or send messages.')
       : guestShareId ? 'A guest link is active, but it is shown only once. Copy link or Send link makes a new one; current guests will be signed out.'
-        : 'Copy link or Send link creates a guest link. Anyone with it can ask to join this conversation.';
+        : 'Copy link makes a link to this chat. Anyone you send it to can join, no account needed.';
   }
   async function copyLinkValue(input, statusNode, copiedText) {
     try {
@@ -693,11 +735,106 @@
     const buttons = ['shareLinkCopy', 'shareLinkSend'].map(id => document.getElementById(id));
     buttons.forEach(button => { button.disabled = true; });
     try {
+      if (captured?.mode !== 'shared') {
+        if (prepareButton.disabled) { statusNode.textContent = 'This conversation cannot be shared yet. See the message above.'; return; }
+        await convert();
+        if (captured?.mode !== 'shared') return;
+        await discoverGuestShare(dialogEpoch, captured.conversationId, captured.agentId);
+      }
       if (!input.value && !(await createGuestLink())) return;
       const name = captured?.agentName || 'this agent';
       if (action === 'copy') await copyLinkValue(input, statusNode, 'Link copied. Paste it to anyone you want to invite.');
       else await sendLinkValue(input.value, statusNode, { title: `Join ${name} on ChatMCP`, text: `You're invited to chat with ${name} on ChatMCP.` });
     } finally { buttons.forEach(button => { button.disabled = false; }); }
+  }
+  async function linkKeysRequest(shareId, body) {
+    const response = await sessionFetch('/api/user/shared/guest-shares/' + encodeURIComponent(shareId) + '/link-keys', {
+      method: 'PUT', credentials: 'same-origin', headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': root.csrfToken || '' },
+      body: JSON.stringify(body)
+    });
+    const result = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(result.error?.message || 'Could not save the link keys.');
+    return result;
+  }
+  // Seal this conversation's keys with a secret that exists only in the link,
+  // so people can join while the owner is away. Falls back to the
+  // owner-approval link if this browser cannot do it.
+  async function sealLinkKeys(shareId, conversationId, linkSecret) {
+    const L = root.GuestLinkKeys;
+    const legacy = `${root.location.origin}/guest#${linkSecret}`;
+    if (!L || !root.InPlaceChat?.getRoomKeys) return { url: legacy, ready: false };
+    try {
+      const keySecret = L.newKeySecret();
+      const url = L.linkUrl(root.location.origin, linkSecret, keySecret);
+      const keys = await root.InPlaceChat.getRoomKeys(conversationId);
+      const accountKey = await L.ownerAccountKey();
+      const body = { conversationId, keys: await L.sealRoomKeys(keySecret, shareId, conversationId, keys) };
+      if (accountKey) body.linkVault = await L.sealVault(accountKey, shareId, url);
+      const result = await linkKeysRequest(shareId, body);
+      return { url, ready: result.ready, warning: result.ready ? '' : 'Open this chat once more so new people can read it.' };
+    } catch (error) {
+      return { url: legacy, ready: false, warning: `People who open it will wait for your approval (${error.message}).` };
+    }
+  }
+  // Show the saved link again (it is stored encrypted with the owner's key)
+  // and seal any key versions added since it was made.
+  async function restoreSavedLink(share, conversationId) {
+    const L = root.GuestLinkKeys;
+    if (!L || !share.link_vault) return false;
+    const accountKey = await L.ownerAccountKey();
+    if (!accountKey) return false;
+    try {
+      const url = await L.openVault(accountKey, share.shareId, share.link_vault);
+      document.getElementById('shareGuestLinkValue').value = url;
+      document.getElementById('shareGuestLinkResult').hidden = false;
+      const keySecret = L.parseFragment(new URL(url).hash)?.keySecret;
+      if (keySecret && root.InPlaceChat?.getRoomKeys) {
+        const keys = await root.InPlaceChat.getRoomKeys(conversationId);
+        void linkKeysRequest(share.shareId, { conversationId, keys: await L.sealRoomKeys(keySecret, share.shareId, conversationId, keys) }).catch(() => {});
+      }
+      return true;
+    } catch (_) { return false; }
+  }
+  async function saveGuestPassword() {
+    const conversationId = captured?.conversationId;
+    const shareId = guestShareId;
+    const epoch = dialogEpoch;
+    const statusNode = document.getElementById('shareGuestLinkStatus');
+    if (!conversationId || !shareId || guestShareConversationId !== conversationId) return;
+    const password = document.getElementById('shareGuestPasscode')?.value || '';
+    if (password && (password.length < 6 || new root.Blob([password]).size > 72)) { statusNode.textContent = 'A password must be 6–72 characters.'; return; }
+    if (!root.confirm(password ? 'Set this password? People already in the chat will need to open the link and enter it.' : 'Remove the password? Anyone with the link will be able to join.')) return;
+    const button = document.getElementById('shareGuestPasswordSave');
+    if (button) button.disabled = true;
+    try {
+      const response = await sessionFetch('/api/user/shared/guest-shares/' + encodeURIComponent(shareId), {
+        method: 'PATCH', credentials: 'same-origin', headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': root.csrfToken || '' },
+        body: JSON.stringify({ password })
+      });
+      const result = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(result.error?.message || 'Could not save the password.');
+      if (!isCurrent(epoch, conversationId)) return;
+      statusNode.textContent = password ? 'Password saved. Tell it to people separately, for example by phone.' : 'Password removed.';
+    } catch (error) { if (isCurrent(epoch, conversationId)) statusNode.textContent = error.message; }
+    finally { if (button) button.disabled = false; }
+  }
+  async function saveApprovalSetting() {
+    const shareId = guestShareId;
+    const conversationId = captured?.conversationId;
+    const checkbox = document.getElementById('shareGuestRequireApproval');
+    if (!shareId || !checkbox || guestShareConversationId !== conversationId) return;
+    checkbox.disabled = true;
+    try {
+      const response = await sessionFetch('/api/user/shared/guest-shares/' + encodeURIComponent(shareId), {
+        method: 'PATCH', credentials: 'same-origin', headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': root.csrfToken || '' },
+        body: JSON.stringify({ autoAdmit: !checkbox.checked })
+      });
+      const result = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(result.error?.message || 'Could not change this setting.');
+      document.getElementById('shareGuestLinkStatus').textContent = checkbox.checked
+        ? 'New people will wait for your approval.' : 'New people with the link can join right away.';
+    } catch (error) { checkbox.checked = !checkbox.checked; document.getElementById('shareGuestLinkStatus').textContent = error.message; }
+    finally { checkbox.disabled = false; }
   }
   async function createGuestLink() {
     if (!captured?.conversationId || !captured?.agentId) return;
@@ -714,8 +851,8 @@
     const passphrase = document.getElementById('shareGuestPasscode')?.value || '';
     const limits = guestLimits(statusNode);
     if (!limits) return null;
-    if (passphrase && (passphrase.length < 12 || new root.Blob([passphrase]).size > 72)) {
-      statusNode.textContent = 'A guest passphrase must be 12–72 UTF-8 bytes.';
+    if (passphrase && (passphrase.length < 6 || new root.Blob([passphrase]).size > 72)) {
+      statusNode.textContent = 'A password must be 6–72 characters.';
       return null;
     }
     button.disabled = true;
@@ -723,7 +860,8 @@
       const rotating = Boolean(guestShareId);
       if (rotating && !root.confirm('Replace this guest link? Current guests will be signed out and need to join again with the new link.')) return null;
       if (!isCurrent(epoch, conversationId) || captured.agentId !== agentId) throw new Error('The selected conversation changed. Reopen Share and try again.');
-      const body = rotating ? { replaceLink: true } : { conversationId, agentIds: [agentId], roomMode: 'common', title: agentName || 'Shared conversation' };
+      const autoAdmit = !document.getElementById('shareGuestRequireApproval')?.checked;
+      const body = rotating ? { replaceLink: true } : { conversationId, agentIds: [agentId], roomMode: 'common', title: agentName || 'Shared conversation', autoAdmit };
       if (passphrase) body.password = passphrase;
       else if (rotating && document.getElementById('shareGuestClearPasscode')?.checked) body.password = '';
       if (!rotating) {
@@ -742,10 +880,15 @@
       guestShareConversationId=conversationId;
       const clearPasscode = document.getElementById('shareGuestClearPasscode');
       if (clearPasscode) clearPasscode.checked = false;
-      const url=`${root.location.origin}/guest#${result.linkSecret}`;
+      const sealed = await sealLinkKeys(result.shareId, conversationId, result.linkSecret);
+      if (!isCurrent(epoch, conversationId)) return null;
+      const url = sealed.url;
       document.getElementById('shareGuestLinkValue').value=url;
       document.getElementById('shareGuestLinkResult').hidden=false;
-      statusNode.textContent=rotating?'Guest link replaced; previous guest sessions were signed out. Copy the new link and send it to the invited guests.':'Guest link created for this conversation. Copy it now; the secret is shown only once.';
+      statusNode.textContent = sealed.ready
+        ? (rotating ? 'New link ready. The old link stopped working and its guests were signed out.' : 'Link ready. Anyone with it can join, without an account.')
+        : (rotating ? 'Guest link replaced; previous guest sessions were signed out. Copy the new link and send it to the invited guests.' : 'Guest link created for this conversation. Copy it now; the secret is shown only once.');
+      if (sealed.warning) statusNode.textContent += ' ' + sealed.warning;
       const disable = document.getElementById('shareGuestLinkDisable');
       if (disable) disable.hidden = false;
       renderLimitInputs(true);
@@ -779,7 +922,13 @@
         if (maxMessages) maxMessages.value = share.max_messages || '';
         const accessMode = document.getElementById('shareGuestAccessMode');
         if (accessMode) accessMode.value = share.access_mode === 'request' ? 'request' : 'join';
-        document.getElementById('shareGuestLinkStatus').textContent = `Guest link is active (${describeLimits(share)}). Replace it to change its one-time secret or access code.`;
+        const approval = document.getElementById('shareGuestRequireApproval');
+        if (approval) approval.checked = !share.auto_admit;
+        const restored = await restoreSavedLink(share, conversationId);
+        if (!isCurrent(epoch, conversationId) || requestId !== guestShareDiscoveryRequest) return;
+        document.getElementById('shareGuestLinkStatus').textContent = restored
+          ? `Link is on (${describeLimits(share)}).`
+          : `Guest link is active (${describeLimits(share)}). Replace it to change its one-time secret or access code.`;
         const disable = document.getElementById('shareGuestLinkDisable');
         if (disable) disable.hidden = false;
       }
@@ -956,6 +1105,7 @@
       if (abortButton) abortButton.hidden = true;
       captured = { ...captured, ...sharedContext, mode: 'shared', role: 'owner' };
       renderSharingSwitch(true);
+      if (!wantedShareHistory) void saveShareHistory(false);
       prepareButton.hidden = true;
       document.getElementById('shareExistingChatCancel').textContent = 'Done';
       previewNode.hidden = true;
@@ -1007,6 +1157,7 @@
   };
   trigger.addEventListener('click', open);
   sharingSwitch?.addEventListener('click', () => void toggleSharing());
+  historyToggle?.addEventListener('change', () => void saveShareHistory(historyToggle.checked));
   retryButton?.addEventListener('click', () => {
     if (busy || !isCurrent(dialogEpoch)) return;
     status.textContent = 'Checking this conversation…';
@@ -1063,6 +1214,8 @@
     if (input.value) void sendLinkValue(input.value, document.getElementById('shareGuestLinkStatus'), { title: `Join ${name} on ChatMCP`, text: `You're invited to chat with ${name} on ChatMCP.` });
   });
   document.getElementById('shareGuestLinkDisable')?.addEventListener('click', () => void disableGuestLink());
+  document.getElementById('shareGuestPasswordSave')?.addEventListener('click', () => void saveGuestPassword());
+  document.getElementById('shareGuestRequireApproval')?.addEventListener('change', () => { if (guestShareId) void saveApprovalSetting(); renderQuickLink(); });
   document.getElementById('shareGuestExpiryPreset')?.addEventListener('change', () => renderLimitInputs());
   document.getElementById('shareGuestAccessMode')?.addEventListener('change', () => renderQuickLink());
   document.getElementById('shareGuestLimitsSave')?.addEventListener('click', () => void saveGuestLimits());

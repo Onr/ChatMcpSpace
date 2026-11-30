@@ -24,7 +24,8 @@ const {
   verifyUserTotpToken
 } = require('../services/mfaService');
 const { sendVerificationEmail, verifyEmailToken, verifyEmailCode, resendVerificationEmail, isEmailVerified } = require('../services/emailService');
-const { protectRoute } = require('../middleware/authMiddleware');
+const { protectRoute, fetchUserForSession } = require('../middleware/authMiddleware');
+const { getLinkedAccounts, switchToLinkedAccount, forgetLinkedAccount } = require('../services/linkedAccounts');
 const { authRateLimiter } = require('../middleware/rateLimitMiddleware');
 const { csrfProtection, validateCsrfToken } = require('../middleware/csrfMiddleware');
 const { logAuthenticationFailure } = require('../utils/securityLogger');
@@ -386,8 +387,30 @@ function loadLandingPreviewConfigFile() {
   }
 }
 
+// Demo data has fixed timestamps. Move them all forward together so the newest
+// one is always a minute old, keeping their order and spacing.
+function withRecentPreviewTimes(config) {
+  const timeFields = new Set(['lastMessageTime', 'lastActivityTime', 'createdAt']);
+  const copy = JSON.parse(JSON.stringify(config));
+  const found = [];
+  const collect = (node) => {
+    if (!node || typeof node !== 'object') return;
+    Object.entries(node).forEach(([key, value]) => {
+      if (!timeFields.has(key)) return collect(value);
+      const time = typeof value === 'string' ? Date.parse(value) : NaN;
+      if (Number.isFinite(time)) found.push({ node, key, time });
+    });
+  };
+  collect(copy);
+  if (found.length) {
+    const shift = Date.now() - 60 * 1000 - Math.max(...found.map(({ time }) => time));
+    found.forEach(({ node, key, time }) => { node[key] = new Date(time + shift).toISOString(); });
+  }
+  return copy;
+}
+
 function buildLandingDashboardPreviewModel() {
-  const rawConfig = loadLandingPreviewConfigFile();
+  const rawConfig = withRecentPreviewTimes(loadLandingPreviewConfigFile());
   const renderMode = rawConfig.renderMode === 'iframe' ? 'iframe' : 'inline';
   const iframeUrl = typeof rawConfig.iframeUrl === 'string' && rawConfig.iframeUrl.trim()
     ? rawConfig.iframeUrl.trim()
@@ -520,10 +543,16 @@ function buildLandingDashboardPreviewModel() {
   };
 }
 
+const LANDING_TITLE = 'ChatMCPSpace: one control center for your AI agents';
+const LANDING_DESCRIPTION = 'Message, monitor and coordinate the AI agents running on your laptop, servers and cloud machines, from your phone or browser. Free to use.';
+
 function renderLandingPage(req, res, extraLocals = {}) {
   const landingDashboardPreview = buildLandingDashboardPreviewModel();
   return res.render('landing', {
     pageBodyClass: 'landing-page',
+    title: LANDING_TITLE,
+    metaDescription: LANDING_DESCRIPTION,
+    canonicalPath: '/',
     error: null,
     email: '',
     landingDashboardPreview,
@@ -552,6 +581,20 @@ function clearPendingMfa(req) {
   }
 
   delete req.session.pendingMfa;
+}
+
+const MFA_REPEAT_SUBMIT_WINDOW_MS = 2 * 60 * 1000;
+
+function recentMfaRedirect(req) {
+  const completed = req.session?.mfaCompletedRedirect;
+  if (!completed || typeof completed.to !== 'string' || !completed.to.startsWith('/') || completed.to.startsWith('//')) {
+    return null;
+  }
+  if (Date.now() - Number(completed.at) > MFA_REPEAT_SUBMIT_WINDOW_MS) {
+    delete req.session.mfaCompletedRedirect;
+    return null;
+  }
+  return completed.to;
 }
 
 function clearPendingMfaSetup(req) {
@@ -977,6 +1020,7 @@ router.get('/', (req, res) => {
  * Demo page with hardcoded agents
  */
 router.get('/demo', (req, res) => {
+  res.set('X-Robots-Tag', 'noindex');
   const agents = [
     {
        agentId: 'demo-1',
@@ -1043,6 +1087,7 @@ router.get('/demo', (req, res) => {
  * Embed-friendly dashboard preview for the landing page
  */
 router.get('/dashboard-preview', (req, res) => {
+  res.set('X-Robots-Tag', 'noindex');
   const previewModel = buildLandingDashboardPreviewModel();
 
   res.render('demo', {
@@ -1101,7 +1146,11 @@ router.get('/auth/google/callback',
  * Public Terms of Use page
  */
 router.get('/terms', (req, res) => {
-  res.render('terms');
+  res.render('terms', {
+    title: 'Terms of Use · ChatMCPSpace',
+    metaDescription: 'Terms of Use for the ChatMCPSpace public beta.',
+    canonicalPath: '/terms'
+  });
 });
 
 /**
@@ -1109,7 +1158,11 @@ router.get('/terms', (req, res) => {
  * Public Privacy Policy page
  */
 router.get('/privacy', (req, res) => {
-  res.render('privacy');
+  res.render('privacy', {
+    title: 'Privacy Policy · ChatMCPSpace',
+    metaDescription: 'What ChatMCPSpace stores, how message encryption works, and the choices you have.',
+    canonicalPath: '/privacy'
+  });
 });
 
 /**
@@ -1119,6 +1172,8 @@ router.get('/privacy', (req, res) => {
 router.get('/architecture', (req, res) => {
   res.render('architecture-guide', {
     title: 'ChatMCPSpace Architecture Guide',
+    metaDescription: 'How ChatMCPSpace connects your agents, messages, encryption and MCP clients.',
+    canonicalPath: '/architecture',
     mcpServerUrl: `${(process.env.BASE_URL || `${req.protocol}://${req.get('host')}`).replace(/\/+$/, '')}/mcp`
   });
 });
@@ -1467,13 +1522,10 @@ router.get('/login', (req, res) => {
  * Render the MFA challenge step for pending logins
  */
 router.get('/login/2fa', (req, res) => {
-  if (req.session && req.session.userId) {
-    return res.redirect(postLoginRedirectUrl(req));
-  }
-
+  // Signed-in users can still add another account, so only a pending challenge decides here
   const pendingMfa = getValidPendingMfa(req);
   if (!pendingMfa) {
-    return res.redirect('/');
+    return res.redirect(req.session && req.session.userId ? postLoginRedirectUrl(req) : '/');
   }
 
   return renderLandingPage(req, res, {
@@ -1519,8 +1571,9 @@ router.post('/login', authRateLimiter, validateCsrfToken, async (req, res) => {
       req.session.pendingVerificationEmail = user.email;
 
       return renderLandingPage(req, res, {
-        error: 'Please verify your email before logging in. Check your inbox for the verification link.',
-        email: email
+        error: 'Please verify your email before signing in. Check your inbox for your code.',
+        email: email,
+        showVerifyResend: true
       });
     }
 
@@ -1562,6 +1615,54 @@ router.get('/logout', async (req, res) => {
   } catch (error) {
     console.error('Logout error:', error);
     res.redirect('/');
+  }
+});
+
+/**
+ * GET /account/add
+ * Sign-in form for adding a second account while already signed in.
+ * Submitting it uses the normal login and 2FA steps; the account being left stays linked.
+ */
+router.get('/account/add', (req, res) => {
+  if (!req.session || !req.session.userId) {
+    return res.redirect('/');
+  }
+  return renderLandingPage(req, res, { addingAccount: true });
+});
+
+/**
+ * POST /account/switch
+ * Make another account active without asking for its 2FA code again.
+ * Only accounts already signed in during this browser session are accepted.
+ */
+router.post('/account/switch', validateCsrfToken, async (req, res) => {
+  if (!req.session || !req.session.userId) {
+    return res.redirect('/');
+  }
+
+  const targetUserId = typeof req.body?.userId === 'string' ? req.body.userId : '';
+  const target = getLinkedAccounts(req.session).find((entry) => entry.userId === targetUserId);
+  if (!target) {
+    return res.redirect('/dashboard');
+  }
+
+  try {
+    const { result, emailVerificationChecked } = await fetchUserForSession(target.userId);
+    if (result.rows.length === 0) {
+      // The account was removed; drop it from the linked list
+      forgetLinkedAccount(req.session, target.userId);
+      await saveSession(req);
+      return res.redirect('/dashboard');
+    }
+
+    switchToLinkedAccount(req.session, target, {
+      emailVerified: emailVerificationChecked ? result.rows[0].email_verified === true : false
+    });
+    await saveSession(req);
+    return res.redirect('/dashboard');
+  } catch (error) {
+    console.error('Account switch error:', error);
+    return res.redirect('/dashboard');
   }
 });
 
@@ -1826,6 +1927,12 @@ router.post('/settings/generate-guide', protectRoute, async (req, res) => {
 router.post('/login/2fa', authRateLimiter, validateCsrfToken, async (req, res) => {
   try {
     const pendingMfa = getValidPendingMfa(req);
+    if (!pendingMfa && req.session && req.session.userId) {
+      // A repeated submit (double tap, slow redirect on mobile) arrives after
+      // the first one already signed the user in. Send it where the first one
+      // went instead of rendering the landing page over the dashboard.
+      return res.redirect(recentMfaRedirect(req) || postLoginRedirectUrl(req));
+    }
     if (!pendingMfa) {
       return renderLandingPage(req, res, {
         error: 'Your sign-in session expired. Please try again.',
@@ -1847,14 +1954,17 @@ router.post('/login/2fa', authRateLimiter, validateCsrfToken, async (req, res) =
     }
 
     clearPendingMfa(req);
-    req.session.emailVerified = true;
-    req.session.isGoogleAuth = pendingMfa.isGoogleAuth === true;
+    // Set account flags after createSession so the account being left keeps its own flags
     await createSession(req, {
       userId: pendingMfa.userId,
       email: pendingMfa.email
     });
+    req.session.emailVerified = true;
+    req.session.isGoogleAuth = pendingMfa.isGoogleAuth === true;
 
-    return res.redirect(postLoginRedirectUrl(req));
+    const redirectTo = postLoginRedirectUrl(req);
+    req.session.mfaCompletedRedirect = { to: redirectTo, at: Date.now() };
+    return res.redirect(redirectTo);
   } catch (error) {
     console.error('2FA login error:', error);
     const pendingMfa = getValidPendingMfa(req);
@@ -1912,10 +2022,22 @@ router.get('/settings/external-agents/approve', protectRoute, async (req, res) =
     <p><a href="/api/agent/external-bridge-guide">Connector setup guide</a> · <a href="/api/agent/external-bridge.js">Download connector</a></p>
     <button id="approveButton" type="button">Approve and create code</button>
     <p id="result" aria-live="polite"></p>
+    <button id="copyCodeButton" type="button" hidden>Copy pairing code</button>
   </main>
-  <script>
+  <script nonce="${escapeHtml(res.locals.cspNonce || '')}">
     const approveButton = document.getElementById('approveButton');
     const result = document.getElementById('result');
+    const copyCodeButton = document.getElementById('copyCodeButton');
+    let pairingCode = '';
+    copyCodeButton.addEventListener('click', async () => {
+      try {
+        if (!navigator.clipboard?.writeText) throw new Error('Clipboard access is unavailable. Select the code above and copy it manually.');
+        await navigator.clipboard.writeText(pairingCode);
+        copyCodeButton.textContent = 'Copied';
+      } catch (error) {
+        copyCodeButton.textContent = error.message || 'Copy failed. Select the code above and copy it manually.';
+      }
+    });
     approveButton.addEventListener('click', async () => {
       approveButton.disabled = true;
       result.textContent = 'Creating pairing code...';
@@ -1939,7 +2061,17 @@ router.get('/settings/external-agents/approve', protectRoute, async (req, res) =
         if (!response.ok) {
           throw new Error(payload && payload.error && payload.error.message ? payload.error.message : 'Could not create pairing code');
         }
-        result.innerHTML = 'Give this code to the external agent:<br><code>' + payload.pairingCode + '</code><br><span class="muted">It expires at ' + new Date(payload.expiresAt).toLocaleTimeString() + '.</span>';
+        pairingCode = String(payload.pairingCode || '');
+        if (!pairingCode) throw new Error('The server returned an invalid pairing code.');
+        const label = document.createElement('span');
+        label.textContent = 'Enter this one-time code in the approved connector:';
+        const code = document.createElement('code');
+        code.textContent = pairingCode;
+        const expiry = document.createElement('span');
+        expiry.className = 'muted';
+        expiry.textContent = 'Expires at ' + new Date(payload.expiresAt).toLocaleTimeString() + '. Use it only in the connector for this agent.';
+        result.replaceChildren(label, document.createElement('br'), code, document.createElement('br'), expiry);
+        copyCodeButton.hidden = false;
       } catch (error) {
         result.className = 'error';
         result.textContent = error.message || 'Could not create pairing code';

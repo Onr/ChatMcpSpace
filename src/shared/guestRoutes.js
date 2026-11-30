@@ -316,6 +316,33 @@ function createGuestRouter({ rateLimiter = guestUnlockRateLimiter } = {}) {
     }
   });
 
+  router.get('/rooms/:room/link-keys', guestSessionRequired, async (req, res, next) => {
+    try {
+      res.json(await guestService.guestLinkKeys({
+        sessionId: req.guestSessionId,
+        sessionTokenHash: req.guestSessionTokenHash,
+        roomId: req.params.room
+      }));
+    } catch (error) {
+      if (error instanceof SharedError) return routeError(res, error);
+      next(error);
+    }
+  });
+
+  router.post('/rooms/:room/join', guestSessionRequired, guestCsrfRequired, async (req, res, next) => {
+    try {
+      res.json(await guestService.selfAdmitGuest({
+        sessionId: req.guestSessionId,
+        sessionTokenHash: req.guestSessionTokenHash,
+        roomId: req.params.room,
+        envelopes: req.body?.envelopes
+      }));
+    } catch (error) {
+      if (error instanceof SharedError) return routeError(res, error);
+      next(error);
+    }
+  });
+
   router.post('/rooms/:room/read', guestSessionRequired, guestCsrfRequired, async (req, res, next) => {
     try {
       res.json(await guestService.guestRead({

@@ -368,13 +368,23 @@ async function verifyEmailCode(email, code) {
   }
 }
 
+const DELAY_NOTE_HTML = `
+              <div style="margin: 0 0 30px; padding: 16px 18px; background-color: #0f172a; border: 1px solid #334155; border-left: 3px solid #f59e0b; border-radius: 8px;">
+                <p style="margin: 0; color: #cbd5e1; font-size: 14px; line-height: 1.6;">
+                  <strong style="color: #f1f5f9;">Sorry for the delay.</strong> Our email service had a configuration problem for some time, so the verification email you requested earlier may never have reached you. This code is new and replaces any earlier one.
+                </p>
+              </div>`;
+
+const DELAY_NOTE_TEXT = `Sorry for the delay. Our email service had a configuration problem for some time, so the verification email you requested earlier may never have reached you. This code is new and replaces any earlier one.`;
+
 /**
  * Generate verification email HTML content with code
  * @param {string} code - 6-digit verification code
  * @param {string} email - User's email
+ * @param {{delayed?: boolean}} [options] - delayed: add a note explaining an old, undelivered request
  * @returns {string} HTML email content
  */
-function generateVerificationCodeEmailHtml(code, email) {
+function generateVerificationCodeEmailHtml(code, email, { delayed = false } = {}) {
   return `
 <!DOCTYPE html>
 <html lang="en">
@@ -408,6 +418,7 @@ function generateVerificationCodeEmailHtml(code, email) {
               <p style="margin: 0 0 20px; color: #94a3b8; font-size: 16px; line-height: 1.6;">
                 Welcome to ChatMCP.Space! Enter the code below to verify your email address.
               </p>
+              ${delayed ? DELAY_NOTE_HTML : ''}
               <p style="margin: 0 0 30px; color: #94a3b8; font-size: 14px;">
                 Registered email: <strong style="color: #f1f5f9;">${email}</strong>
               </p>
@@ -461,14 +472,15 @@ function generateVerificationCodeEmailHtml(code, email) {
  * Generate plain text version of verification code email
  * @param {string} code - 6-digit verification code
  * @param {string} email - User's email
+ * @param {{delayed?: boolean}} [options] - delayed: add a note explaining an old, undelivered request
  * @returns {string} Plain text email content
  */
-function generateVerificationCodeEmailText(code, email) {
+function generateVerificationCodeEmailText(code, email, { delayed = false } = {}) {
   return `
 ChatMCP.Space (Public Beta) - Email Verification
 
 Welcome! Enter the following code to verify your email address:
-
+${delayed ? `\n${DELAY_NOTE_TEXT}\n` : ''}
 Your Verification Code: ${code}
 
 Registered email: ${email}
@@ -620,9 +632,10 @@ Security Note: If you didn't create an account with us, you can safely ignore th
  * @param {string} userId - User ID
  * @param {string} email - User's email address
  * @param {Object} metadata - Optional metadata (IP, user agent, etc.)
+ * @param {{delayed?: boolean}} [options] - delayed: explain the delay in the email (old, undelivered request)
  * @returns {Promise<Object>} Result with success status
  */
-async function sendVerificationEmail(userId, email, metadata = {}) {
+async function sendVerificationEmail(userId, email, metadata = {}, { delayed = false } = {}) {
   const transport = getTransporter();
   
   if (!transport) {
@@ -645,8 +658,8 @@ async function sendVerificationEmail(userId, email, metadata = {}) {
       replyTo: process.env.EMAIL_REPLY_TO || EMAIL_CONFIG.from,
       to: email,
       subject: `${code} is your ChatMCP.Space verification code`,
-      text: generateVerificationCodeEmailText(code, email),
-      html: generateVerificationCodeEmailHtml(code, email),
+      text: generateVerificationCodeEmailText(code, email, { delayed }),
+      html: generateVerificationCodeEmailHtml(code, email, { delayed }),
       headers: {
         'X-Entity-Ref-ID': userId, // For tracking
         'X-Email-Type': 'verification'
@@ -664,7 +677,8 @@ async function sendVerificationEmail(userId, email, metadata = {}) {
       status: 'pending',
       metadata: {
         ...metadata,
-        codeExpiryMinutes: TOKEN_CONFIG.codeExpirationMinutes
+        codeExpiryMinutes: TOKEN_CONFIG.codeExpirationMinutes,
+        ...(delayed ? { delayedRequest: true } : {})
       }
     });
 
@@ -782,8 +796,23 @@ async function resendVerificationEmail(email, metadata = {}) {
       };
     }
 
+    // An account that is over an hour old and has never had a verification email
+    // delivered is an old request that was lost (e.g. during the SMTP outage),
+    // so the new email says so.
+    const ageResult = await query(
+      `SELECT created_at < (NOW()::timestamp - INTERVAL '1 hour') AS is_old FROM users WHERE user_id = $1`,
+      [user.user_id]
+    );
+    const deliveredResult = await query(
+      `SELECT log_id FROM email_logs
+       WHERE user_id = $1 AND email_type = 'verification' AND status IN ('sent', 'delivered')
+       LIMIT 1`,
+      [user.user_id]
+    );
+    const delayed = ageResult.rows[0]?.is_old === true && deliveredResult.rows.length === 0;
+
     // Send new verification email
-    return await sendVerificationEmail(user.user_id, user.email, metadata);
+    return await sendVerificationEmail(user.user_id, user.email, metadata, { delayed });
 
   } catch (error) {
     console.error('Failed to resend verification email:', error);

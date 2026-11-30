@@ -4,6 +4,8 @@ const path = require('path');
 const STATIC_PROVIDER_MODELS = {
   codex: [
     { value: 'default', label: 'Default' },
+    { value: 'gpt-6.2-sol', label: 'GPT-6.2 Sol' },
+    { value: 'gpt-6.2-astra', label: 'GPT-6.2 Astra' },
     { value: 'gpt-6.1-terra', label: 'GPT-6.1 Terra' },
     { value: 'gpt-6-astra', label: 'GPT-6 Astra' },
     { value: 'gpt-6-sol', label: 'GPT-6 Sol' },
@@ -27,6 +29,8 @@ const STATIC_PROVIDER_MODELS = {
   ],
   openai: [
     { value: 'default', label: 'Default' },
+    { value: 'gpt-6.2-sol', label: 'GPT-6.2 Sol' },
+    { value: 'gpt-6.2-astra', label: 'GPT-6.2 Astra' },
     { value: 'gpt-6.1-terra', label: 'GPT-6.1 Terra' },
     { value: 'gpt-6-astra', label: 'GPT-6 Astra' },
     { value: 'gpt-6-sol', label: 'GPT-6 Sol' },
@@ -40,6 +44,7 @@ const STATIC_PROVIDER_MODELS = {
   ],
   claude: [
     { value: 'default', label: 'Default' },
+    { value: 'claude-fable-5-2', label: 'Claude Fable 5.2' },
     { value: 'claude-fable-5-1', label: 'Claude Fable 5.1' },
     { value: 'claude-mythos-5-1', label: 'Claude Mythos 5.1 (invite only)' },
     { value: 'claude-opus-5-5', label: 'Claude Opus 5.5' },
@@ -63,6 +68,7 @@ const STATIC_PROVIDER_MODELS = {
   ],
   gemini: [
     { value: 'default', label: 'Default' },
+    { value: 'gemini-4-carbon', label: 'Gemini 4 Carbon' },
     { value: 'gemini-4-argon', label: 'Gemini 4 Argon' },
     { value: 'gemini-3.8-flash', label: 'Gemini 3.8 Flash' },
     { value: 'gemini-3.7-flash', label: 'Gemini 3.7 Flash' },
@@ -116,9 +122,22 @@ const STATIC_PROVIDER_MODELS = {
     { value: 'openai/o3', label: 'OpenAI o3' }
   ],
   antigravity: [
-    // IDs `agy --model` accepted on 2026-10-16 (4.6 Claude models were retired);
-    // account rosters differ, so the CLI's `agy models` sync adds the rest.
+    // Neon and Hydrogen IDs `agy --model` accepted on 2026-11-19 (that account no
+    // longer lists Carbon); others accepted on 2026-10-16. Account rosters differ,
+    // so the CLI's `agy models` sync replaces this list per user.
     { value: 'default', label: 'Default' },
+    { value: 'gemini-4-neon-xhigh', label: 'Gemini 4 Neon (XHigh)' },
+    { value: 'gemini-4-neon-high', label: 'Gemini 4 Neon (High)' },
+    { value: 'gemini-4-neon-medium', label: 'Gemini 4 Neon (Medium)' },
+    { value: 'gemini-4-neon-low', label: 'Gemini 4 Neon (Low)' },
+    { value: 'gemini-4-hydrogen-xhigh', label: 'Gemini 4 Hydrogen (XHigh)' },
+    { value: 'gemini-4-hydrogen-high', label: 'Gemini 4 Hydrogen (High)' },
+    { value: 'gemini-4-hydrogen-medium', label: 'Gemini 4 Hydrogen (Medium)' },
+    { value: 'gemini-4-hydrogen-low', label: 'Gemini 4 Hydrogen (Low)' },
+    { value: 'gemini-4-carbon', label: 'Gemini 4 Carbon' },
+    { value: 'gemini-4-carbon-high', label: 'Gemini 4 Carbon (High)' },
+    { value: 'gemini-4-carbon-medium', label: 'Gemini 4 Carbon (Medium)' },
+    { value: 'gemini-4-carbon-low', label: 'Gemini 4 Carbon (Low)' },
     { value: 'gemini-4-argon', label: 'Gemini 4 Argon' },
     { value: 'gemini-4-argon-high', label: 'Gemini 4 Argon (High)' },
     { value: 'gemini-4-argon-medium', label: 'Gemini 4 Argon (Medium)' },
@@ -127,6 +146,10 @@ const STATIC_PROVIDER_MODELS = {
     { value: 'gemini-3.8-flash-high', label: 'Gemini 3.8 Flash (High)' },
     { value: 'gemini-3.8-flash-medium', label: 'Gemini 3.8 Flash (Medium)' },
     { value: 'gemini-3.8-flash-low', label: 'Gemini 3.8 Flash (Low)' },
+    { value: 'claude-fable-5-2', label: 'Claude Fable 5.2' },
+    { value: 'claude-fable-5-2-high', label: 'Claude Fable 5.2 (High)' },
+    { value: 'claude-fable-5-2-medium', label: 'Claude Fable 5.2 (Medium)' },
+    { value: 'claude-fable-5-2-low', label: 'Claude Fable 5.2 (Low)' },
     { value: 'claude-opus-5-5', label: 'Claude Opus 5.5' },
     { value: 'claude-opus-5-5-high', label: 'Claude Opus 5.5 (High)' },
     { value: 'claude-opus-5-5-medium', label: 'Claude Opus 5.5 (Medium)' },
@@ -153,10 +176,12 @@ const STATIC_PROVIDER_MODELS = {
   ],
   openrouter: [
     { value: 'default', label: 'Default' },
+    { value: 'anthropic/claude-fable-5.2', label: 'Claude Fable 5.2' },
     { value: 'anthropic/claude-opus-5.5', label: 'Claude Opus 5.5' },
     { value: 'anthropic/claude-sonnet-5.5', label: 'Claude Sonnet 5.5' },
     { value: 'anthropic/claude-haiku-5.5', label: 'Claude Haiku 5.5' },
     { value: 'anthropic/claude-fable-5.1', label: 'Claude Fable 5.1' },
+    { value: 'google/gemini-4-carbon', label: 'Gemini 4 Carbon' },
     { value: 'google/gemini-4-argon', label: 'Gemini 4 Argon' },
     { value: 'google/gemini-3.8-flash', label: 'Gemini 3.8 Flash' },
     { value: 'openai/gpt-6.1-terra', label: 'GPT-6.1 Terra' },
@@ -195,6 +220,22 @@ const ACCOUNT_SCOPED_PROVIDERS = new Set(['codex']);
 // A CLI's model metadata can still list IDs the account rejects at run time,
 // so a runner reports each rejected ID once and it stays hidden for a while.
 const REJECTED_MODEL_TTL_MS = 30 * 86400000;
+
+function parseVersion(value) {
+  if (typeof value !== 'string') return null;
+  const match = value.trim().match(/^(?:[^0-9]*)(\d+)\.(\d+)\.(\d+)(?:[-+].*)?$/);
+  return match ? match.slice(1, 4).map(Number) : null;
+}
+
+function compareVersions(a, b) {
+  const parsedA = parseVersion(a);
+  const parsedB = parseVersion(b);
+  if (!parsedA || !parsedB) return null;
+  for (let index = 0; index < 3; index += 1) {
+    if (parsedA[index] !== parsedB[index]) return parsedA[index] > parsedB[index] ? 1 : -1;
+  }
+  return 0;
+}
 
 function deepClone(value) {
   return JSON.parse(JSON.stringify(value));
@@ -320,7 +361,9 @@ function getProviderModelCatalog(userId) {
   return merged;
 }
 
-function updateProviderModelsForUser(userId, provider, models, source = 'cli', { rejected = [] } = {}) {
+function updateProviderModelsForUser(userId, provider, models, source = 'cli', {
+  rejected = [], clearRejected = false, clientVersion = null
+} = {}) {
   if (!userId || !SUPPORTED_PROVIDERS.has(provider)) {
     return { updated: false, reason: 'invalid_user_or_provider' };
   }
@@ -331,17 +374,56 @@ function updateProviderModelsForUser(userId, provider, models, source = 'cli', {
   }
 
   const cache = readUserModelCache(userId);
+  const existingEntry = cache[provider];
+  const incomingVersion = typeof clientVersion === 'string' && clientVersion.trim().length <= 64
+    ? clientVersion.trim() : null;
+  if (PROVIDER_SYNC_SOURCES.has(source) && PROVIDER_SYNC_SOURCES.has(existingEntry?.source) && existingEntry?.clientVersion) {
+    const comparison = compareVersions(incomingVersion, existingEntry.clientVersion);
+    // Once a version-aware runner has synced a roster, legacy runners and
+    // genuinely older provider CLIs may not replace it. This matters when the
+    // same account has several agents whose PATHs resolve different binaries.
+    if (comparison === null || comparison < 0) {
+      return {
+        updated: true,
+        ignored: true,
+        reason: comparison === null ? 'missing_client_version' : 'older_client_version',
+        provider,
+        count: Array.isArray(existingEntry.models) ? existingEntry.models.length : 0,
+        updatedAt: existingEntry.updatedAt
+      };
+    }
+  }
   const updatedAt = new Date().toISOString();
-  const rejectedByValue = new Map(activeRejectedModels(cache[provider]).map(row => [row.value, row]));
+  // A fresh authoritative account roster is the recovery path after a provider
+  // enables a model that it previously rejected. Public/bundled catalogs cannot
+  // clear a rejection because they do not prove availability for this account.
+  const canClearRejected = clearRejected === true && PROVIDER_SYNC_SOURCES.has(source);
+  const rejectedByValue = new Map((canClearRejected ? [] : activeRejectedModels(cache[provider]))
+    .map(row => [row.value, row]));
   for (const raw of Array.isArray(rejected) ? rejected.slice(0, 20) : []) {
     const value = sanitizeModelValue(raw);
     if (value && value !== 'default') rejectedByValue.set(value, { value, at: updatedAt });
   }
   // A model the account accepts again is listed again once its entry expires.
+  // If another agent or PATH with an older CLI reports a strict subset of an
+  // already-synced authoritative CLI list, keep the richer list so newer models
+  // (such as gpt-6.1-sol / gpt-6.1-terra) are not wiped out by an older binary.
+  const incomingAllowed = normalized.filter(option => !rejectedByValue.has(option.value));
+  let nextModels = incomingAllowed;
+  if (PROVIDER_SYNC_SOURCES.has(source) && PROVIDER_SYNC_SOURCES.has(cache[provider]?.source) && Array.isArray(cache[provider]?.models)) {
+    const existingAllowed = dedupeAndNormalizeOptions(cache[provider].models).filter(option => !rejectedByValue.has(option.value));
+    const existingSet = new Set(existingAllowed.map(option => option.value));
+    const incomingNonDefault = incomingAllowed.filter(option => option.value !== 'default');
+    if (incomingNonDefault.length > 0 && existingAllowed.length > incomingAllowed.length &&
+        incomingNonDefault.every(option => existingSet.has(option.value))) {
+      nextModels = existingAllowed;
+    }
+  }
   cache[provider] = {
     source,
     updatedAt,
-    models: normalized.filter(option => !rejectedByValue.has(option.value)),
+    models: nextModels,
+    ...(incomingVersion ? { clientVersion: incomingVersion } : {}),
     ...(rejectedByValue.size ? { rejected: Array.from(rejectedByValue.values()) } : {})
   };
   writeUserModelCache(userId, cache);

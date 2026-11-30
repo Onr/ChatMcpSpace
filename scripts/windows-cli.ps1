@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [ValidateSet('tui','help','doctor','create','start','stop','restart','status','logs','list','send','retry','skip','repair-encryption','verify','update')]
+    [ValidateSet('tui','help','doctor','create','start','stop','restart','status','logs','list','send','retry','skip','repair-encryption','verify','update','refresh')]
     [string]$Command = 'tui',
     [string]$Name,
     [string]$Message,
@@ -30,6 +30,18 @@ if (-not $Node) { throw 'Rerun Windows setup to automatically install Node.js 22
 $env:PATH = (Split-Path -Parent $Node.Source) + [IO.Path]::PathSeparator + $env:PATH
 
 $ProviderLabels = [ordered]@{ codex = 'Codex (OpenAI / ChatGPT account)'; claude = 'Claude Code (Anthropic account)'; gemini = 'Gemini CLI (Google account)' }
+
+# Plain .NET hashing. Get-FileHash comes from a PowerShell module that can be
+# missing when module paths are not set up, so do not depend on it.
+function Get-Sha256Hex {
+    param([string]$Path)
+    $Stream = [IO.File]::OpenRead($Path)
+    try {
+        $Hasher = [System.Security.Cryptography.SHA256]::Create()
+        try { return ([BitConverter]::ToString($Hasher.ComputeHash($Stream)) -replace '-', '').ToLowerInvariant() }
+        finally { $Hasher.Dispose() }
+    } finally { $Stream.Dispose() }
+}
 
 function Get-InstalledProviders {
     $Output = & $Node.Source $Runner providers
@@ -82,7 +94,7 @@ function Get-JetspaceUpdate {
     $Changed = @()
     foreach ($Property in @($Manifest.files.PSObject.Properties)) {
         $Installed = Join-Path $Root $Property.Name
-        if (-not (Test-Path -LiteralPath $Installed -PathType Leaf) -or (Get-FileHash -LiteralPath $Installed -Algorithm SHA256).Hash.ToLowerInvariant() -ne "$($Property.Value)") { $Changed += $Property.Name }
+        if (-not (Test-Path -LiteralPath $Installed -PathType Leaf) -or (Get-Sha256Hex -Path $Installed) -ne "$($Property.Value)") { $Changed += $Property.Name }
     }
     return [pscustomobject]@{ BaseUrl = $BaseUrl; Changed = $Changed }
 }
@@ -95,7 +107,7 @@ function Confirm-JetspaceAgentSetup {
     param([string]$AgentName, [string]$BaseUrl)
     Write-Host ''
     Write-Host 'One last check: receive a website message and deliver a reply.' -ForegroundColor Cyan
-    Write-Host "Open $BaseUrl and send Hello to $AgentName. Keep this window open."
+    Write-Host "Open $BaseUrl and send Hello to $AgentName. Keep this window open until the check finishes."
     Write-Host 'Waiting up to 5 minutes. This checks the message password and your signed-in AI CLI.'
     while ($true) {
         $Output = & $Node.Source $Runner wait-for-setup $AgentName
@@ -121,7 +133,8 @@ function Confirm-JetspaceAgentSetup {
             }
             'waiting' {
                 Write-Host "Setup is not verified yet. Continue later with: jetspace verify $AgentName" -ForegroundColor Yellow
-                Write-Host 'Your agent remains available while Windows is awake. You do not need to create it again.'
+                Write-Host 'Your agent keeps running in the background. You do not need to create it again.'
+                Write-Host "Bring it back any time with: jetspace start $AgentName"
                 return $false
             }
             { $_ -in @('task-failed','failed') } {
@@ -226,11 +239,11 @@ function Show-JetspaceTui {
                 }
             }
             Clear-Host
-            $CliHash = (Get-FileHash -LiteralPath (Join-Path $Root 'windows-cli.ps1') -Algorithm SHA256).Hash
+            $CliHash = Get-Sha256Hex -Path (Join-Path $Root 'windows-cli.ps1')
             # Call the existing command as argument objects. Agent names and
             # message text never become executable PowerShell or cmd.exe text.
             & (Join-Path $Root 'windows-cli.ps1') @Arguments
-            if ($Action -eq 'update' -and (Get-FileHash -LiteralPath (Join-Path $Root 'windows-cli.ps1') -Algorithm SHA256).Hash -ne $CliHash) {
+            if ($Action -eq 'update' -and (Get-Sha256Hex -Path (Join-Path $Root 'windows-cli.ps1')) -ne $CliHash) {
                 # This menu is still the old code in memory.
                 Write-Host 'Run jetspace again to open the updated menu.'
                 return
@@ -255,12 +268,15 @@ switch ($Command) {
         Write-Host 'jetspace list'
         Write-Host 'jetspace doctor (check installation and available providers; no credentials required)'
         Write-Host 'jetspace update (check for a newer version and install it after you confirm)'
+        Write-Host 'jetspace refresh [NAME] (after an update or a new AI CLI install: restart running agents so they load the latest code and see the installed providers, after you confirm)'
         Write-Host 'jetspace send NAME "Message to the dashboard"'
         Write-Host ''
         Write-Host 'Agents use your installed, signed-in AI CLI (Codex, Claude Code or Gemini); create offers to install one if none is found.'
         Write-Host 'In Command Prompt, quote messages for send and avoid & | % ^ characters; PowerShell has no such limits.'
-        Write-Host 'Chief of Staff spawning, shared rooms and automatic runtime updates are not available here.'
+        Write-Host 'Agents can be shared from the dashboard. In shared chats they can send files if the agent was allowed to edit files at setup; it saves them in the project''s .jetspace-shared-files folder (kept 7 days, ignored by git).'
+        Write-Host 'Chief of Staff spawning and automatic runtime updates are not available here.'
         Write-Host 'To update, run jetspace update. It stops your running agents, updates them and starts them again.'
+        Write-Host 'Agents run in the background until you stop them or Windows restarts or signs out. They do not start automatically at sign-in yet; use jetspace start NAME.'
         Write-Host 'If a run was interrupted, inspect the project before choosing retry (repeat) or skip (acknowledge).'
     }
     'create' {
@@ -333,11 +349,14 @@ switch ($Command) {
         Invoke-NativeAgent -Arguments @('start', $Name.Trim())
         $Verified = Confirm-JetspaceAgentSetup -AgentName $Name.Trim() -BaseUrl $Configuration.baseUrl
         Write-Host ''
-        if ($Verified) { Write-Host "Setup complete. $($Name.Trim()) runs in the background while Windows is awake." }
+        if ($Verified) { Write-Host "Setup complete. $($Name.Trim()) is running in the background." }
+        Write-Host 'It keeps running after you close this window. It does not start by itself when you sign in to Windows yet.'
+        Write-Host "After a restart or sign-out, start it with: jetspace start $($Name.Trim())  (or open jetspace and choose Start Existing Agent)"
         Write-Host "Manage it: jetspace status|logs|stop|start $($Name.Trim())"
     }
     'verify' {
         if (-not $Name) { throw 'Use: jetspace verify NAME' }
+        Invoke-NativeAgent -Arguments @('start', $Name)
         $Configuration = Get-Content -LiteralPath (Join-Path $Root 'installation.json') -Raw | ConvertFrom-Json
         [void](Confirm-JetspaceAgentSetup -AgentName $Name -BaseUrl $Configuration.baseUrl)
     }
@@ -376,10 +395,48 @@ switch ($Command) {
         $Setup = Join-Path ([IO.Path]::GetTempPath()) ('jetspace-setup-' + [guid]::NewGuid().ToString('N') + '.ps1')
         try {
             Invoke-WebRequest -UseBasicParsing -Uri "$($Update.BaseUrl)/setup.ps1" -OutFile $Setup
-            & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $Setup -NoCreate
+            # A PowerShell 7 window leaves its module paths in this process, and
+            # Windows PowerShell then fails to load its own modules. Let the
+            # setup process build its default module path.
+            $ModulePath = [Environment]::GetEnvironmentVariable('PSModulePath', 'Process')
+            [Environment]::SetEnvironmentVariable('PSModulePath', $null, 'Process')
+            try { & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $Setup -NoCreate }
+            finally { [Environment]::SetEnvironmentVariable('PSModulePath', $ModulePath, 'Process') }
             if ($LASTEXITCODE -ne 0) { throw 'The update did not finish. See the error above; your previous version is still installed.' }
         } finally { Remove-Item -LiteralPath $Setup -Force -ErrorAction SilentlyContinue }
         Write-Host 'Jetspace is updated.' -ForegroundColor Green
+    }
+    'refresh' {
+        # Restarting an agent reloads the installed runner and makes it report
+        # the AI CLIs it can see now. Nothing restarts without confirmation.
+        $Update = Get-JetspaceUpdate
+        if ($Update.Changed.Count -gt 0) {
+            Write-Host "A Jetspace update is available ($($Update.Changed -join ', ')). Run jetspace update first; it restarts running agents too." -ForegroundColor Cyan
+            return
+        }
+        $Lines = @(& $Node.Source $Runner list)
+        if ($LASTEXITCODE -ne 0) { throw 'Could not list agents. Run jetspace doctor for diagnostics.' }
+        $Running = @($Lines | ForEach-Object {
+            $Parts = "$_" -split "`t", 3
+            if ($Parts.Count -eq 3 -and $Parts[1] -eq 'running') { $Parts[0] }
+        })
+        if ($Name) { $Running = @($Running | Where-Object { $_ -eq $Name }) }
+        if ($Running.Count -eq 0) {
+            Write-Host 'No matching agent is running. Start it with jetspace start NAME; it loads the latest code then.'
+            return
+        }
+        Write-Host "Running agents: $($Running -join ', ')."
+        Write-Host 'Refresh stops each one briefly and starts it again. Your agents, settings and messages are kept.'
+        if ((Read-Host 'Refresh now? [y/N]') -notmatch '^(y|yes)$') {
+            Write-Host 'Not refreshed.'
+            return
+        }
+        foreach ($Agent in $Running) {
+            Write-Host "Refreshing $Agent..."
+            & $Node.Source $Runner restart $Agent
+            if ($LASTEXITCODE -ne 0) { Write-Warning "$Agent did not restart (see the message above). Start it with: jetspace start $Agent" }
+        }
+        Write-Host 'Refresh finished.' -ForegroundColor Green
     }
     'send' {
         if (-not $Name -or -not $Message) { throw 'Use: jetspace send NAME "Message"' }

@@ -13,15 +13,39 @@
   <link rel="help" href="/for-agents" title="Connect your agent">
   <link rel="alternate" type="text/plain" href="/llms.txt" title="Agent discovery">
   <link rel="alternate" type="text/plain" href="/agent-setup.md" title="Agent setup instructions">
-  <title>
-    <%= typeof title !=='undefined' ? title : 'ChatMCPSpace' %>
-  </title>
+  <%
+    const pageTitle = locals.title || 'ChatMCPSpace';
+    const pageDescription = locals.metaDescription || '';
+    const siteUrl = locals.siteUrl || '';
+  %>
+  <title><%= pageTitle %></title>
+  <% if (pageDescription) { %>
+  <meta name="description" content="<%= pageDescription %>">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="ChatMCPSpace">
+  <meta property="og:title" content="<%= pageTitle %>">
+  <meta property="og:description" content="<%= pageDescription %>">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="<%= pageTitle %>">
+  <meta name="twitter:description" content="<%= pageDescription %>">
+  <% if (siteUrl) { %>
+  <meta property="og:image" content="<%= siteUrl + assetUrl('/images/og-card.jpg') %>">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="ChatMCPSpace dashboard with several AI agents">
+  <meta name="twitter:image" content="<%= siteUrl + assetUrl('/images/og-card.jpg') %>">
+  <% if (locals.canonicalPath) { %>
+  <meta property="og:url" content="<%= siteUrl + canonicalPath %>">
+  <link rel="canonical" href="<%= siteUrl + canonicalPath %>">
+  <% } %>
+  <% } %>
+  <% } %>
   <link rel="icon" type="image/png" href="/images/favicon.png">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="/css/tailwind.css?v=<%= Date.now() %>">
-  <link rel="stylesheet" href="/css/style.css?v=<%= Date.now() %>">
+  <link rel="stylesheet" href="<%= assetUrl('/css/tailwind.css') %>">
+  <link rel="stylesheet" href="<%= assetUrl('/css/style.css') %>">
   <link rel="stylesheet" href="/css/rich-rendering.css">
   <style>
     /* Styles moved to public/css/style.css */
@@ -249,6 +273,19 @@
                       Copy API Key
                     </button>
                     <% } %>
+                    <% } %>
+                    <% (typeof linkedAccounts !== 'undefined' ? linkedAccounts : []).forEach(function (account) { %>
+                      <form method="POST" action="/account/switch" class="inline">
+                        <input type="hidden" name="_csrf" value="<%= typeof csrfToken !== 'undefined' ? csrfToken : '' %>">
+                        <input type="hidden" name="userId" value="<%= account.userId %>">
+                        <button type="submit" id="navSwitchAccountButton"
+                          class="px-3 py-1.5 rounded-lg border border-slate-700/60 text-slate-200 hover:bg-white/5 transition text-xs font-medium"
+                          title="Switch to <%= account.email %>">Switch to <%= account.email %></button>
+                      </form>
+                    <% }); %>
+                    <% if (typeof linkedAccounts !== 'undefined' && linkedAccounts.length === 0) { %>
+                      <a href="/account/add" id="navAddAccountLink"
+                        class="px-3 py-1.5 rounded-lg border border-slate-700/60 text-slate-200 hover:bg-white/5 transition text-xs font-medium">Add account</a>
                     <% } %>
                       <a href="/logout" id="navLogoutLink"
                         class="px-3 py-1.5 rounded-lg border border-red-500/30 text-red-400 hover:bg-red-500/10 transition text-xs font-medium">Logout</a>
@@ -501,7 +538,7 @@
           </div>
           <!-- Feedback submissions use multipart requests when an image is attached.
                Version this script so clients never keep a pre-upload implementation cached. -->
-          <script src="/js/feedback.js?v=<%= Date.now() %>"></script>
+          <script src="<%= assetUrl('/js/feedback.js') %>"></script>
 </body>
 
 </html>

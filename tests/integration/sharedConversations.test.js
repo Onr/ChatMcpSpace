@@ -67,6 +67,10 @@ async function setup() {
   await fixture.query(invitationMigration);
   await fixture.query(fs.readFileSync(path.join(__dirname, '../../src/db/migrations/057_add_shared_message_recipients.sql'), 'utf8'));
   await fixture.query(fs.readFileSync(path.join(__dirname, '../../src/db/migrations/058_add_shared_agent_read_receipts.sql'), 'utf8'));
+  // This fixture has no guest tables (and pg-mem lacks ALTER TABLE IF EXISTS),
+  // so apply the account-member part of the history migration.
+  await fixture.query(fs.readFileSync(path.join(__dirname, '../../src/db/migrations/071_shared_history_visibility.sql'), 'utf8')
+    .split('ALTER TABLE IF EXISTS shared_guest_members')[0]);
   jest.doMock('../../src/db/connection', () => ({
     query: fixture.query,
     getClient: () => fixture.pool.connect()
@@ -248,13 +252,13 @@ test('only the owner can pause sharing; members lose access and regain it withou
   await expect(s.sharingSettings(alice.userId, room.id, 'false')).rejects.toMatchObject({ status: 400 });
   const off = await request(app).put(`/shared/${room.id}/sharing`).send({ enabled: false });
   expect(off.status).toBe(200);
-  expect(off.body).toEqual({ enabled: false });
+  expect(off.body).toMatchObject({ enabled: false });
   await expect(s.history(bob.userId, room.id)).rejects.toMatchObject({ status: 403 });
   await expect(s.send(bob.userId, room.id, await body('Blocked'))).rejects.toMatchObject({ status: 403 });
   expect((await threads.getChatContext(bob.userId, room.id)).capabilities.send).toBe(false);
   expect((await s.history(alice.userId, room.id))).toHaveLength(1);
   expect((await s.get(alice.userId, room.id)).room.sharing_enabled).toBe(false);
-  expect((await request(app).get(`/shared/${room.id}/sharing`)).body).toEqual({ enabled: false });
+  expect((await request(app).get(`/shared/${room.id}/sharing`)).body).toMatchObject({ enabled: false });
   expect((await request(app).put(`/shared/${room.id}/sharing`).send({ enabled: 'false' })).status).toBe(400);
   await s.sharingSettings(alice.userId, room.id, true);
   expect((await threads.getChatContext(bob.userId, room.id)).capabilities.send).toBe(true);
@@ -361,6 +365,75 @@ realPostgresTest('server receipt stays delivered after participant reads and cla
   expect((await s.messageStatuses(alice.userId, room.id, [source.id]))[0].readAt).toBe(status.readAt);
 });
 
+realPostgresTest('owner can hide earlier history from people who join and show it again', async () => {
+  const early = await s.send(alice.userId, room.id, await body('Before Bob joined'));
+  await expect(s.sharingSettings(alice.userId, room.id, undefined, 'no')).rejects.toMatchObject({ status: 400 });
+  expect(await s.sharingSettings(alice.userId, room.id, undefined, false)).toMatchObject({ shareHistory: false, historySetting: true });
+  await join('participant');
+  const late = await s.send(alice.userId, room.id, await body('After Bob joined'));
+  const ids = rows => rows.map(row => row.id);
+  expect(ids(await s.history(bob.userId, room.id, 0))).toEqual(expect.arrayContaining([late.id]));
+  expect(ids(await s.history(bob.userId, room.id, 0))).not.toContain(early.id);
+  expect(ids(await s.history(bob.userId, room.id, 0, null, '9999999'))).not.toContain(early.id);
+  expect(ids(await s.history(alice.userId, room.id, 0))).toEqual(expect.arrayContaining([early.id, late.id]));
+  await expect(s.send(bob.userId, room.id, await body('Quote', { replyTo: [early.id] }))).rejects.toMatchObject({ status: 400 });
+  await expect(s.sharingSettings(bob.userId, room.id, undefined, true)).rejects.toMatchObject({ status: 403 });
+  expect(await s.sharingSettings(alice.userId, room.id, undefined, true)).toMatchObject({ shareHistory: true });
+  expect(ids(await s.history(bob.userId, room.id, 0))).toEqual(expect.arrayContaining([early.id, late.id]));
+});
+realPostgresTest('people who joined before the history setting existed keep the full history', async () => {
+  const early = await s.send(alice.userId, room.id, await body('Old message'));
+  await join('participant');
+  await fixture.query('UPDATE shared_members SET history_from_seq=NULL WHERE conversation_id=$1 AND user_id=$2', [room.id, bob.userId]);
+  await s.sharingSettings(alice.userId, room.id, undefined, false);
+  expect((await s.history(bob.userId, room.id, 0)).map(row => row.id)).toContain(early.id);
+});
+realPostgresTest('an owner note reaches only the agent and its reply stays with the owner', async () => {
+  await join('participant');
+  const note = await s.send(alice.userId, room.id, await body('Private instruction', { audience: { mode: 'agent' } }));
+  expect(note.recipient_principals).toEqual([{ kind: 'user', id: alice.userId }]);
+  expect((await s.history(bob.userId, room.id, 0)).map(row => row.id)).not.toContain(note.id);
+  expect((await s.history(alice.userId, room.id, 0)).map(row => row.id)).toContain(note.id);
+  await expect(s.send(bob.userId, room.id, await body('Not the owner', { audience: { mode: 'agent' } }))).rejects.toMatchObject({ status: 403 });
+  await expect(s.send(alice.userId, room.id, await body('Humans cannot target', { audience: { mode: 'all' } }))).rejects.toMatchObject({ status: 403 });
+  await expect(s.send(alice.userId, room.id, await body('Addressed note', { audience: { mode: 'agent' }, addressedTo: [bob.userId] }))).rejects.toMatchObject({ status: 400 });
+  const claimed = await s.claim(agent, runtimeId);
+  expect(claimed.messages.map(row => row.id)).toContain(note.id);
+  await s.finish(agent, runtimeId, claimed.id, { messages: [await body('Understood, owner')] });
+  const reply = (await s.history(alice.userId, room.id, 0)).find(row => row.sender_agent_id);
+  expect(reply.recipient_principals).toEqual([{ kind: 'user', id: alice.userId }]);
+  expect((await s.history(bob.userId, room.id, 0)).some(row => row.sender_agent_id)).toBe(false);
+});
+realPostgresTest("the agent reads the owner's private notes on a member's turn while the member never does", async () => {
+  await s.sharingSettings(alice.userId, room.id, undefined, false);
+  const earlyNote = await s.send(alice.userId, room.id, await body('Be brief with everyone', { audience: { mode: 'agent' } }));
+  const earlyMessage = await s.send(alice.userId, room.id, await body('Before Bob joined'));
+  await join('participant');
+  const note = await s.send(alice.userId, room.id, await body('Do not quote prices', { audience: { mode: 'agent' } }));
+  const hidden = await s.send(alice.userId, room.id, await body('For someone else'));
+  await fixture.query('UPDATE shared_messages SET recipient_principals=$2 WHERE id=$1', [hidden.id, JSON.stringify([{ kind: 'user', id: eve.userId }])]);
+  const asked = await s.send(bob.userId, room.id, await body('What is the price?'));
+  // Bind the runtime to a protocol-2 task that Bob requested.
+  const taskId = uid();
+  await fixture.query('ALTER TABLE shared_runtimes ADD COLUMN IF NOT EXISTS protocol_version INTEGER NOT NULL DEFAULT 1');
+  await fixture.query('CREATE TABLE IF NOT EXISTS shared_tasks(task_id UUID PRIMARY KEY, conversation_id UUID, requester_kind TEXT, requester_id UUID)');
+  await fixture.query('INSERT INTO shared_tasks VALUES($1,$2,$3,$4)', [taskId, room.id, 'user', bob.userId]);
+  await fixture.query('UPDATE shared_runtimes SET protocol_version=2,execution_id=$2 WHERE agent_id=$1', [agent, taskId]);
+  const ids = (await s.agentHistory(agent, room.id, 0, runtimeId)).map(row => row.id);
+  expect(ids).toEqual(expect.arrayContaining([earlyNote.id, note.id, asked.id]));
+  expect(ids).not.toContain(hidden.id);
+  expect(ids).not.toContain(earlyMessage.id);
+  const seen = (await s.history(bob.userId, room.id, 0)).map(row => row.id);
+  expect(seen).not.toContain(note.id);
+  expect(seen).not.toContain(earlyNote.id);
+});
+realPostgresTest('an agent can still choose to tell everyone after a private note', async () => {
+  await join('participant');
+  await s.send(alice.userId, room.id, await body('Announce this to everyone', { audience: { mode: 'agent' } }));
+  const claimed = await s.claim(agent, runtimeId);
+  await s.finish(agent, runtimeId, claimed.id, { messages: [await body('Announcement', { audience: { mode: 'all' } })] });
+  expect((await s.history(bob.userId, room.id, 0)).some(row => row.sender_agent_id)).toBe(true);
+});
 realPostgresTest('read acknowledgements are restricted to the active runtime and exact batch sources', async () => {
   const source = await s.send(alice.userId, room.id, await body('Claimed'));
   const claimed = await s.claim(agent, runtimeId);
@@ -518,6 +591,25 @@ postgresHistoryTest('history import resumes idempotently, excludes imported rows
   expect(canonical).toHaveLength(2);
   expect(canonical.map(row => row.dispatch_eligible)).toEqual([false, false]);
   expect((await historyImports.ownerPrivateHistory(alice.userId, binding.conversationId)).messages).toEqual([]);
+});
+postgresHistoryTest('the owner in a shared chat gets the encrypted peer message and its downloadable file', async () => {
+  const migrate = name => fixture.query(fs.readFileSync(path.join(__dirname, '../../src/db/migrations', name), 'utf8'));
+  await migrate('018_add_agent_messages.sql');
+  await fixture.query('CREATE TABLE agent_message_attachments(agent_message_id UUID,attachment_id UUID,attachment_order INT)');
+  await migrate('073_agent_link_keys.sql');
+  const peer = uid(), messageId = uid(), file = uid();
+  await fixture.query('INSERT INTO agents(agent_id,user_id,agent_name,position) VALUES($1,$2,$3,0)', [peer,bob.userId,'Peer']);
+  await fixture.query(`INSERT INTO agent_messages(agent_message_id,sender_agent_id,recipient_agent_id,content,encrypted,recipient_owner_copy)
+    VALUES($1,$2,$3,'sealed text',TRUE,$4)`, [messageId,peer,agent,{ wrappedKey:'test',ciphertext:'test' }]);
+  await fixture.query(`INSERT INTO attachments(attachment_id,content_type,file_name,size_bytes,storage_key,encrypted,agent_id,uploaded_by,iv_base64,auth_tag_base64)
+    VALUES($1,'image/png','peer.png',8,'peer-fixture',TRUE,$2,'agent','fixture-iv','fixture-tag')`, [file,peer]);
+  await fixture.query('INSERT INTO agent_message_attachments VALUES($1,$2,0)', [messageId,file]);
+  const page = await historyImports.ownerPrivateHistory(alice.userId, room.id);
+  expect(page.messages.find(m => m.messageId === messageId)).toMatchObject({
+    encryptionScope:'shared_dm_password', ownerCopy:{ wrappedKey:'test' }, type:'agent_dm_received',
+    attachments:[{ attachmentId:file, downloadUrl:'/api/user/attachments/'+file, encryption:{ivBase64:'fixture-iv'} }]
+  });
+  await expect(historyImports.ownerPrivateHistory(bob.userId, room.id)).rejects.toMatchObject({ status:404 }); // Not in the chat: it stays hidden.
 });
 postgresHistoryTest('private history is owner-only and paged in the shared chat without changing shared visibility', async () => {
   const privateId = uid();
@@ -733,6 +825,18 @@ test('late join gets retained history keys, removal blocks access and requires f
   });
   expect((await fixture.query('SELECT * FROM shared_key_envelopes WHERE principal=$1', ['user:' + bob.userId])).rows).toHaveLength(0);
 });
+test('re-sealing a sharing key with the password keeps the same key pair and never accepts private parts', async () => {
+  const before = await s.identity('user:' + bob.userId);
+  const sealed = await C.encrypt(account, { moved: true }, 'user:' + bob.userId);
+  await expect(s.rewrapIdentity(bob.userId, { publicKey: before.public_key, privateKey: sealed })).resolves.toEqual({ ok: true });
+  const after = await s.identity('user:' + bob.userId);
+  expect(after.public_key).toEqual(before.public_key);
+  expect(after.private_key).toEqual(sealed);
+  await expect(s.rewrapIdentity(bob.userId, { publicKey: { ...before.public_key, d: 'secret' }, privateKey: sealed })).rejects.toMatchObject({ status: 409 });
+  const other = await s.identity('user:' + eve.userId);
+  await expect(s.rewrapIdentity(bob.userId, { publicKey: other.public_key, privateKey: sealed })).rejects.toMatchObject({ status: 409 });
+});
+
 test('key recovery pauses access until another manager approves and reprovisions history', async () => {
   await join();
   await s.send(alice.userId, room.id, await body('Before recovery'));
@@ -976,9 +1080,24 @@ test('concurrent removal and send serialize on the conversation lock', async () 
     status: 403
   });
 });
-test('default manager can change configured profiles and stop but cannot widen permissions', async () => {
+test('only the owner changes the provider/model; a manager can stop', async () => {
   await join();
+  const before = (await fixture.query('SELECT runtime_config FROM agents WHERE agent_id=$1', [agent])).rows[0].runtime_config;
+  await expect(s.control(bob.userId, room.id, {
+    action: 'profile',
+    provider: 'fixture',
+    model: 'other'
+  })).rejects.toMatchObject({
+    status: 403
+  });
+  expect((await fixture.query('SELECT runtime_config FROM agents WHERE agent_id=$1', [agent])).rows[0].runtime_config).toEqual(before);
   await s.control(bob.userId, room.id, {
+    action: 'stop'
+  });
+  expect((await fixture.query('SELECT stop_requested_at FROM agents WHERE agent_id=$1', [agent])).rows[0].stop_requested_at).toBeTruthy();
+});
+test('owner can change configured profiles but cannot widen permissions', async () => {
+  await s.control(alice.userId, room.id, {
     action: 'profile',
     provider: 'fixture',
     model: 'other',
@@ -992,17 +1111,13 @@ test('default manager can change configured profiles and stop but cannot widen p
   });
   expect(a.runtime_config.sandbox_mode).toBe('none');
   expect(a.runtime_config.model).toBe('other');
-  await expect(s.control(bob.userId, room.id, {
+  await expect(s.control(alice.userId, room.id, {
     action: 'profile',
     provider: 'arbitrary',
     model: 'test'
   })).rejects.toMatchObject({
     status: 400
   });
-  await s.control(bob.userId, room.id, {
-    action: 'stop'
-  });
-  expect((await fixture.query('SELECT stop_requested_at FROM agents WHERE agent_id=$1', [agent])).rows[0].stop_requested_at).toBeTruthy();
 });
 test('participant cannot manage or impersonate owner', async () => {
   await join('participant');

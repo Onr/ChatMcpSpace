@@ -142,7 +142,7 @@
       join.disabled = true;
       feedback.hidden = true;
       try {
-        await initializeIdentity();
+        await initializeIdentity({ promptUnlock: true });
         const acceptResponse = await sessionFetch('/api/user/chat-threads/invitations/' + encodeURIComponent(invitationId) + '/accept', {
           method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrf() },
           body: JSON.stringify({ requestId: crypto.randomUUID() })
@@ -212,23 +212,234 @@
     }
     await uploadSharedFile(context.conversationId, fileId, keyVersion, bytes, entry.file.name);
   }
-  async function initializeIdentity() {
+  // Ask for the agent encryption password and continue once it is entered.
+  // Only user-started actions prompt; background key upkeep never opens a dialog.
+  function waitForAccountUnlock() {
+    return new Promise((resolve, reject) => {
+      const modal = root.document?.getElementById('decryptionPasswordModal');
+      const previousLayer = modal ? modal.style.zIndex : '';
+      if (modal) modal.style.zIndex = '300';
+      const finish = (callback, value) => {
+        if (modal) modal.style.zIndex = previousLayer;
+        root.removeEventListener('encryption:unlocked', unlocked);
+        root.removeEventListener('encryption:unlock-cancelled', cancelled);
+        callback(value);
+      };
+      const unlocked = () => finish(resolve);
+      const cancelled = () => finish(reject, Object.assign(new Error(SHARING_PASSWORD_SKIPPED), { code: 'ENCRYPTION_LOCKED' }));
+      root.addEventListener('encryption:unlocked', unlocked);
+      root.addEventListener('encryption:unlock-cancelled', cancelled);
+      root.DashboardHelpers.unlockEncryption();
+    });
+  }
+  const SHARING_NEEDS_PASSWORD = 'Sharing needs your agent encryption password in this browser. Enter the password you chose when you set up your agents, then try again.';
+  const SHARING_PASSWORD_SKIPPED = 'Nothing was changed because the agent encryption password was not entered. Try again when you have it.';
+  const SHARING_KEY_ELSEWHERE = 'Your sharing key is still locked to the browser where sharing was first set up, so this browser cannot open it, even with your password. Open the dashboard once in that browser and enter your agent encryption password there. The key then moves to your password and works in any browser. If you no longer have that browser, press Recover shared encryption access. That makes a new sharing key here, so you can share again. Your own access to each shared chat you are already in then pauses until another manager of that chat approves it, and a chat where you are the only manager stays locked.';
+  // Errors reach the dashboard through many places (Share dialog, toasts,
+  // invitation notices), all set with textContent. Wherever the recovery
+  // phrase shows up, it becomes a button that runs recovery right here.
+  // (/shared redirects to the dashboard while in-place sharing is on, so a
+  // link there could never work.)
+  const RECOVER_PHRASE = 'Recover shared encryption access';
+  // The outcome replaces the error the button sat in (for example inside the
+  // Share dialog, which covers the bottom notice), so it shows where the
+  // person is looking. Only a button that is gone falls back to the notice.
+  function showRecoveryOutcome(message, tone, anchor) {
+    const holder = anchor?.isConnected ? anchor.parentElement : null;
+    if (holder && holder.id !== 'sharingAccessNoticeText') {
+      holder.textContent = message;
+      holder.classList?.add(tone === 'ok' ? 'text-emerald-200' : 'text-amber-100');
+      return;
+    }
+    const notice = root.document?.getElementById('sharingAccessNotice');
+    const text = root.document?.getElementById('sharingAccessNoticeText');
+    if (!notice || !text) { root.alert?.(message); return; }
+    text.textContent = message;
+    text.dataset.recoveryOutcome = 'true';
+    text.className = tone === 'ok' ? 'text-sm text-emerald-200' : 'text-sm text-amber-100';
+    const unlock = root.document.getElementById('sharingAccessUnlock');
+    if (unlock) unlock.hidden = true;
+    notice.hidden = false;
+  }
+  // Lists the shared chats recovery would pause, and which of them have no
+  // other active manager who could approve the new key.
+  async function recoveryImpact() {
+    const listing = await api('');
+    const rooms = (listing?.rooms || []).filter(room => ['active', 'pending'].includes(room.status));
+    const affected = [];
+    for (const room of rooms) {
+      let otherManager = false;
+      try {
+        const details = await api('/' + encodeURIComponent(room.id));
+        otherManager = (details.members || []).some(member => member.user_id !== viewerId &&
+          member.status === 'active' && ['owner', 'manager'].includes(member.role));
+      } catch (_) { /* Unknown: treat as no other manager, the safer warning. */ }
+      affected.push({ name: room.title || room.agent_name || 'Shared chat', agent: room.agent_name || '', locked: !otherManager });
+    }
+    return affected;
+  }
+  let recovering = null;
+  async function recoverSharedIdentity() {
+    if (recovering) return recovering;
+    recovering = (async () => {
+      viewerId = rootNode()?.dataset.userId || viewerId;
+      if (!viewerId) throw new Error('Your account identity is unavailable. Refresh the dashboard.');
+      let accountKey = await root.getStoredEncryptionKey?.() || root.DashboardHelpers?.getEncryptionKey?.();
+      if (!accountKey && typeof root.DashboardHelpers?.unlockEncryption === 'function') {
+        await waitForAccountUnlock();
+        accountKey = await root.getStoredEncryptionKey?.() || root.DashboardHelpers?.getEncryptionKey?.();
+      }
+      // The new key is sealed with the password, so it must be entered first.
+      if (!accountKey) throw Object.assign(new Error('Recovery needs your agent encryption password in this browser. Enter the password you chose when you set up your agents, then press Recover again.'), { code: 'ENCRYPTION_LOCKED' });
+      const affected = await recoveryImpact();
+      const locked = affected.filter(item => item.locked);
+      const lines = ['Make a new sharing key for your account?', '',
+        'You can then share agents again from any browser where you enter your agent encryption password.'];
+      if (affected.length) {
+        lines.push('', `Your access to ${affected.length === 1 ? 'this shared chat' : `these ${affected.length} shared chats`} pauses until another manager approves it:`);
+        for (const item of affected) lines.push(`• ${item.name}${item.agent && item.agent !== item.name ? ` (${item.agent})` : ''}${item.locked ? ' (no other manager: stays locked)' : ''}`);
+        if (locked.length) lines.push('', 'A locked chat can no longer be opened by you, including that agent\'s chat here on the dashboard. Your other agents are not affected.');
+      }
+      lines.push('', 'This cannot be undone.');
+      if (!root.confirm?.(lines.join('\n'))) return { cancelled: true };
+      const principal = `user:${viewerId}`;
+      const pair = await C.identity(accountKey, principal);
+      await api('/identity/recover', { ...pair, confirm: true });
+      privateKey = await C.privateKey(accountKey, pair.privateKey, principal);
+      identityPromise = null;
+      keysByRoom.clear();
+      listSignature = null;
+      return { affected };
+    })();
+    try { return await recovering; }
+    finally { recovering = null; }
+  }
+  function runRecoveryFromButton(button) {
+    if (button) button.disabled = true;
+    return recoverSharedIdentity().then(result => {
+      if (result?.cancelled) return result;
+      const locked = (result.affected || []).filter(item => item.locked).length;
+      showRecoveryOutcome('Done. Your new sharing key works in any browser where you enter your agent encryption password. Press Try again or Share to continue.' +
+        (locked ? ` ${locked === 1 ? 'One older shared chat stays' : `${locked} older shared chats stay`} locked because no other manager can approve you.` : ''), 'ok', button);
+      void refreshList();
+      return result;
+    }).catch(error => {
+      showRecoveryOutcome(error?.code === 'ENCRYPTION_LOCKED' && error.message === SHARING_PASSWORD_SKIPPED
+        ? 'Nothing was changed because the agent encryption password was not entered.'
+        : `Recovery did not finish, and nothing was changed: ${error?.message || 'please try again.'}`, 'warn', button);
+      return { error };
+    }).finally(() => { if (button) button.disabled = false; });
+  }
+  function linkRecoveryPhrase(node) {
+    const doc = root.document;
+    if (!doc?.createTreeWalker || !node || !String(node.textContent || '').includes(RECOVER_PHRASE)) return;
+    const base = node.nodeType === 3 ? node.parentNode : node;
+    if (!base) return;
+    const walker = doc.createTreeWalker(base, 4);
+    const hits = [];
+    for (let text = walker.nextNode(); text; text = walker.nextNode()) {
+      if (text.nodeValue.includes(RECOVER_PHRASE) && !text.parentElement?.closest('a, button, textarea, script, style, [contenteditable]')) hits.push(text);
+    }
+    for (const text of hits) {
+      const at = text.nodeValue.indexOf(RECOVER_PHRASE);
+      const rest = text.splitText(at);
+      rest.splitText(RECOVER_PHRASE.length);
+      const link = doc.createElement('button');
+      link.type = 'button';
+      link.dataset.sharingRecover = 'true';
+      link.className = 'inline font-semibold text-amber-300 underline underline-offset-2';
+      link.textContent = RECOVER_PHRASE;
+      link.addEventListener('click', event => {
+        event.preventDefault();
+        event.stopPropagation();
+        void runRecoveryFromButton(link);
+      });
+      rest.replaceWith(link);
+    }
+  }
+  if (root.MutationObserver && root.document?.body) {
+    new root.MutationObserver(records => {
+      for (const record of records) for (const node of record.addedNodes) linkRecoveryPhrase(node);
+    }).observe(root.document.body, { childList: true, subtree: true });
+  }
+  // Older pages linked the phrase to /shared#recover, which redirects here
+  // and keeps #recover. Recovery cannot be undone, so the link only brings up
+  // the button; the person still presses it and confirms the warning.
+  function showRecoveryEntry() {
+    const doc = root.document;
+    const notice = doc?.getElementById('sharingAccessNotice');
+    const text = doc?.getElementById('sharingAccessNoticeText');
+    if (!notice || !text) return;
+    root.history?.replaceState?.(null, '', root.location.pathname + root.location.search);
+    text.className = 'text-sm text-amber-100';
+    text.dataset.recoveryOutcome = 'true';
+    text.textContent = `To make a new sharing key, press ${RECOVER_PHRASE}. You see which shared chats are affected before anything changes.`;
+    linkRecoveryPhrase(text);
+    const unlock = doc.getElementById('sharingAccessUnlock');
+    if (unlock) unlock.hidden = true;
+    notice.hidden = false;
+    notice.style.outline = '3px solid #f59e0b';
+    notice.style.outlineOffset = '2px';
+    text.querySelector('button[data-sharing-recover]')?.focus?.();
+  }
+  if (root.location?.hash === '#recover') showRecoveryEntry();
+  root.addEventListener?.('hashchange', () => { if (root.location.hash === '#recover') showRecoveryEntry(); });
+  // A sharing key sealed by this browser's local key moves onto the agent
+  // encryption password, so any browser with the password can open it.
+  // Best effort: sharing keeps working in this browser if the move fails.
+  async function resealWithAccountKey(browserKey, accountKey, saved, principal) {
+    try {
+      const jwk = await C.decrypt(browserKey, saved.private_key, principal);
+      if (!jwk || !saved.public_key || jwk.n !== saved.public_key.n) return;
+      const sealed = await C.encrypt(accountKey, jwk, principal);
+      await C.privateKey(accountKey, sealed, principal);
+      await api('/identity/private', { publicKey: saved.public_key, privateKey: sealed }, 'PUT');
+    } catch (error) { root.console?.warn?.('The sharing key could not be moved to the encryption password yet.', error?.message || error); }
+  }
+  async function initializeIdentity({ promptUnlock = false } = {}) {
+    try { return await openIdentity(); }
+    catch (error) {
+      if (!promptUnlock || error.code !== 'ENCRYPTION_LOCKED' || typeof root.DashboardHelpers?.unlockEncryption !== 'function') throw error;
+    }
+    await waitForAccountUnlock();
+    return openIdentity();
+  }
+  async function openIdentity() {
     if (privateKey) return;
     if (identityPromise) return identityPromise;
     identityPromise = (async () => {
     const accountKey = await root.getStoredEncryptionKey?.() || root.DashboardHelpers?.getEncryptionKey?.();
-    if (!accountKey) throw Object.assign(new Error('Unlock your account encryption locally to finish granting access.'), { code: 'ENCRYPTION_LOCKED' });
     viewerId = rootNode()?.dataset.userId || '';
     if (!viewerId) throw new Error('Your account identity is unavailable. Refresh the dashboard.');
+    const principal = `user:${viewerId}`;
     let saved = await api('/identity');
     if (!saved) {
-      const pair = await C.identity(accountKey, `user:${viewerId}`);
+      // New sharing keys are always sealed with the password, never with a
+      // browser-only key, so they open in every browser that has the password.
+      if (!accountKey) throw Object.assign(new Error(SHARING_NEEDS_PASSWORD), { code: 'ENCRYPTION_LOCKED' });
+      const pair = await C.identity(accountKey, principal);
       saved = await api('/identity', { ...pair, displayName: rootNode()?.dataset.displayName || 'Member' }, 'PUT');
+      privateKey = await C.privateKey(accountKey, saved.private_key, principal);
+      return;
     }
-    try {
-      privateKey = await C.privateKey(accountKey, saved.private_key, `user:${viewerId}`);
-    } catch (_) {
-      throw Object.assign(new Error('Unlock with the account encryption password used to set up sharing on this account.'), { code: 'ENCRYPTION_LOCKED' });
+    const candidates = accountKey ? [accountKey] : [];
+    for (const identityKey of candidates) {
+      try { privateKey = await C.privateKey(identityKey, saved.private_key, principal); break; }
+      catch (_) { /* Try the browser identity key before requesting recovery. */ }
+    }
+    if (!privateKey) {
+      const deviceKey = await C.deviceKey(principal, { create: false });
+      if (deviceKey) {
+        try { privateKey = await C.privateKey(deviceKey, saved.private_key, principal); }
+        catch (_) { /* The identity belongs to another local key. */ }
+        if (privateKey && accountKey) await resealWithAccountKey(deviceKey, accountKey, saved, principal);
+      }
+    }
+    if (!privateKey) {
+      // Without the account key the password usually fixes this; with it, the
+      // identity was sealed by another browser's local key.
+      if (accountKey) throw Object.assign(new Error(SHARING_KEY_ELSEWHERE), { code: 'SHARED_IDENTITY_ELSEWHERE' });
+      throw Object.assign(new Error(SHARING_NEEDS_PASSWORD), { code: 'ENCRYPTION_LOCKED' });
     }
     })();
     try { await identityPromise; }
@@ -253,6 +464,22 @@
     const clear = () => { if (roomRefreshes.get(id) === pending) roomRefreshes.delete(id); };
     pending.then(clear, clear);
     return pending;
+  }
+  async function linkKeysFetch(url, { method = 'GET', body } = {}) {
+    const response = await root.fetch(url, {
+      method, credentials: 'same-origin', cache: 'no-store',
+      headers: body ? { 'Content-Type': 'application/json', 'X-CSRF-Token': csrf() } : { 'X-CSRF-Token': csrf() },
+      body: body ? JSON.stringify(body) : undefined
+    });
+    const value = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(value.error?.message || 'Request failed');
+    return value;
+  }
+  // Every key version the owner holds for a shared room (used to seal guest links).
+  async function getRoomKeys(conversationId) {
+    await initializeIdentity();
+    const { keys } = await refreshRoom({ conversationId, mode: 'shared' });
+    return keys;
   }
   async function unwrapRoomKeys(roomData) {
     const keys = new Map();
@@ -333,6 +560,11 @@
       // Another owner tab may have won initial provisioning. Always use the
       // accepted envelopes, never the locally generated losing key.
       keys = await unwrapRoomKeys(roomData);
+      // A new key version must also be sealed for the guest link, or people
+      // opening the link later would wait for the owner.
+      if (root.GuestLinkKeys && roomData.room.member.role === 'owner') {
+        void root.GuestLinkKeys.resealForRoom(conversationId, keys, { fetchJson: (url, options = {}) => linkKeysFetch(url, options) }).catch(() => {});
+      }
     } else if (!keys.has(currentVersion)) {
       throw new Error('Waiting for an authorized member to provide conversation keys.');
     }
@@ -351,9 +583,17 @@
     if (message.sender_guest_id) return 'guest';
     return message.sender_user_id === roomData?.room?.owner_id ? 'owner' : 'participant';
   }
+  // The owner's note for the agent: sent by the owner, delivered to the owner only.
+  function agentOnlyNote(message, roomData) {
+    const ownerId = String(roomData?.room?.owner_id || '');
+    const recipients = Array.isArray(message.recipient_principals) ? message.recipient_principals : [];
+    return Boolean(ownerId && String(message.sender_user_id || '') === ownerId && recipients.length === 1 &&
+      recipients[0].kind === 'user' && String(recipients[0].id) === ownerId);
+  }
   function audienceLabel(message, roomData) {
     const recipients = Array.isArray(message.recipient_principals) ? message.recipient_principals : [];
     if (!recipients.length) return 'Everyone';
+    if (agentOnlyNote(message, roomData)) return 'you and the agent only';
     const ownerId = String(roomData?.room?.owner_id || '');
     const names = recipients.map(target => {
       if (target.kind === 'user') {
@@ -453,6 +693,7 @@
       if (!refreshLatest || !merged.has(message.messageId)) { merged.set(message.messageId, message); changed = true; }
       else {
         const cached = merged.get(message.messageId);
+        if (message.ownerCopy && !cached.ownerCopy) { cached.ownerCopy = message.ownerCopy; changed = true; }
         if (message.readAt) cached.readAt = message.readAt;
         for (const field of ['deliveryState', 'deliveryFailed', 'failedReason']) {
           if (message[field] !== undefined) cached[field] = message[field];
@@ -606,6 +847,7 @@
           sharedAudienceLabel: audienceLabel(message, roomData),
           sharedSenderKind: senderKind(message, roomData),
           sharedAudienceMode: message.recipient_principals?.length ? 'selected' : 'all',
+          sharedAgentOnly: agentOnlyNote(message, roomData),
           options,
           selectedOption,
           attachments,
@@ -684,7 +926,7 @@
     const selectedFiles = Array.isArray(files) ? files.filter(entry => entry?.file) : [];
     if ((!text || !String(text).trim()) && !selectedFiles.length) throw new Error('Write a message or attach a file before sending.');
     traceSend('send:identity:begin', { conversationId: context.conversationId, epoch });
-    await initializeIdentity();
+    await initializeIdentity({ promptUnlock: true });
     traceSend('send:identity:done', { conversationId: context.conversationId, epoch });
     traceSend('send:room:begin', { conversationId: context.conversationId, epoch });
     const { roomData, keys } = await refreshRoom(context, { allowRotation: true });
@@ -707,7 +949,8 @@
         id: crypto.randomUUID(),
         keyVersion: version,
         payload: await C.encrypt(keys.get(version), { text: String(text || '').trim(), files: fileMetadata }, `${context.conversationId}:${version}`),
-        addressedTo: [], replyTo: options.replyTo ? [options.replyTo] : [], fileIds: fileMetadata.map(file => file.id), clientFileIds
+        addressedTo: [], replyTo: options.replyTo ? [options.replyTo] : [], fileIds: fileMetadata.map(file => file.id), clientFileIds,
+        ...(options.agentOnly && roomData?.room?.owner_id === viewerId ? { audience: { mode: 'agent' } } : {})
       };
       if (epoch !== contextEpoch || activeContext?.conversationId !== context.conversationId) throw new Error('Conversation changed before the message was sent. Your draft is still in the composer.');
       sessionStorage.setItem(idKey, JSON.stringify(body));
@@ -725,7 +968,7 @@
       const original = await C.decrypt(originalKey, body.payload, `${context.conversationId}:${body.keyVersion}`);
       const sameFiles = JSON.stringify(body.clientFileIds || []) === JSON.stringify(selectedFiles.map(entry => entry.id));
       preserveDraft = String(original?.text || '').trim() !== String(text || '').trim() || !sameFiles ||
-        (body.replyTo?.[0] || null) !== (options.replyTo || null);
+        (body.replyTo?.[0] || null) !== (options.replyTo || null) || Boolean(body.audience) !== Boolean(options.agentOnly);
       if (Number(body.keyVersion) !== version) {
         if ((body.fileIds || []).length && !sameFiles) throw new Error('The saved shared attachment request needs its original files to recover after key rotation. Your new draft is still available.');
         body.keyVersion = version;
@@ -760,7 +1003,7 @@
     const context = activeContext;
     const epoch = contextEpoch;
     if (!context || context.mode !== 'shared' || !context.capabilities?.send) throw new Error('You cannot answer questions in this conversation yet.');
-    await initializeIdentity();
+    await initializeIdentity({ promptUnlock: true });
     const { roomData, keys } = await refreshRoom(context, { allowRotation: true });
     if (epoch !== contextEpoch || activeContext?.conversationId !== context.conversationId) throw new Error('Conversation changed before the answer was sent.');
     const keyVersion = Number(roomData.room.key_version);
@@ -789,7 +1032,17 @@
     accessMaintenance = Promise.allSettled(owned.map(async context => {
       // Session access can inspect admission before local decryption is ready.
       // Avoid requiring an unlock for rooms which already have usable access.
-      const details = await api('/' + encodeURIComponent(context.conversationId));
+      let details;
+      try { details = await api('/' + encodeURIComponent(context.conversationId)); }
+      catch (error) {
+        // After key recovery the owner's own row waits for another manager.
+        // That is expected, so do not raise a "not found" notice on every load.
+        if (error.status === 404) {
+          const listing = await api('').catch(() => null);
+          if ((listing?.rooms || []).some(room => room.id === context.conversationId && room.status === 'recovering')) return;
+        }
+        throw error;
+      }
       const needsSetup = details.room.rotation_required ||
         !(details.keys || []).some(key => Number(key.key_version) === Number(details.room.key_version)) ||
         (details.members || []).some(member => member.status === 'pending') ||
@@ -802,8 +1055,11 @@
         .filter(result => result.status === 'rejected');
       const notice = document.getElementById('sharingAccessNotice');
       if (notice) {
-        notice.hidden = failures.length === 0;
         const text = document.getElementById('sharingAccessNoticeText');
+        // Keep a recovery outcome visible; upkeep only hides what it showed.
+        const keepOutcome = failures.length === 0 && text?.dataset.recoveryOutcome === 'true';
+        if (!keepOutcome) notice.hidden = failures.length === 0;
+        if (text && failures.length) { delete text.dataset.recoveryOutcome; text.className = 'text-sm text-amber-100'; }
         const unlock = document.getElementById('sharingAccessUnlock');
         const locked = failures.some(result => result.reason?.code === 'ENCRYPTION_LOCKED');
         if (text && failures.length) text.textContent = `Access setup for ${[...new Set(failures.map(result => result.context.agentName || 'your agent'))].join(', ')}: ${failures[0].reason?.message || 'Please retry.'}`;
@@ -927,7 +1183,7 @@
           feedback.hidden = true; status.textContent = 'Opening…';
           try {
             if (item.membershipStatus === 'invited') {
-              await initializeIdentity();
+              await initializeIdentity({ promptUnlock: true });
               await api('/' + encodeURIComponent(item.conversationId) + '/accept', {});
             }
             const current = await sessionFetch('/api/user/chat-threads/' + encodeURIComponent(item.conversationId), { credentials: 'same-origin', cache: 'no-store' });
@@ -1055,9 +1311,17 @@
       if (epoch === contextEpoch) root.DashboardHelpers?.ownerHistoryStatus?.(context.conversationId, error.message, true);
     });
   });
-  root.InPlaceChat = { refreshList, resolveAgentContext, setContext, getContext: () => activeContext, loadTimeline, loadOlderTimeline,
+  async function readDmOwnerCopy(message) {
+    await initializeIdentity();
+    const key = await C.unwrap(message.ownerCopy.wrappedKey, privateKey);
+    const copy = JSON.parse(await root.E2EEncryption.decryptMessage(message.ownerCopy.ciphertext, key));
+    if (copy.id !== message.messageId || typeof copy.content !== 'string') throw new Error('Invalid owner copy');
+    return copy.content;
+  }
+
+  root.InPlaceChat = { readDmOwnerCopy, refreshList, resolveAgentContext, setContext, getContext: () => activeContext, loadTimeline, loadOlderTimeline,
     hasOlderMessages, isLoadingOlder: () => olderRequest?.epoch === contextEpoch, sendMessage, answerQuestion, leaveConversation,
-    maintainOwnedAccess, prepareOwnerShare, encryptImportedPayload, encryptImportedFile, decryptSharedFile, ensureIdentity: initializeIdentity };
+    maintainOwnedAccess, prepareOwnerShare, encryptImportedPayload, encryptImportedFile, decryptSharedFile, ensureIdentity: () => initializeIdentity({ promptUnlock: true }), getRoomKeys, recoverSharedIdentity: () => runRecoveryFromButton(null) };
   // dashboard.js also selects the remembered private agent during
   // DOMContentLoaded. Run deep-link selection after that initialization so it
   // cannot immediately replace the requested shared context.
@@ -1097,7 +1361,7 @@
     if (requestSecret) {
       history.replaceState(null, '', location.pathname + location.search);
       try {
-        await initializeIdentity();
+        await initializeIdentity({ promptUnlock: true });
         const response = await sessionFetch('/api/user/shared/link-requests', {
           method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrf() },
           body: JSON.stringify({ linkSecret: requestSecret })

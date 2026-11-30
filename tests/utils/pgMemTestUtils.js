@@ -151,6 +151,7 @@ async function applyArchiveSchema(query) {
       agent_message_id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
       sender_agent_id UUID NOT NULL REFERENCES agents(agent_id) ON DELETE CASCADE,
       recipient_agent_id UUID NOT NULL REFERENCES agents(agent_id) ON DELETE CASCADE,
+      recipient_owner_copy JSONB,
       content TEXT NOT NULL,
       encrypted BOOLEAN DEFAULT FALSE,
       priority INTEGER NOT NULL DEFAULT 0 CHECK (priority IN (0, 1, 2)),

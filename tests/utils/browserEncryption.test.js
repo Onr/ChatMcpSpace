@@ -83,3 +83,108 @@ test('a code from another account is rejected before registering an agent', asyn
     expect(fs.existsSync(agentFile(directory, 'test'))).toBe(false);
   } finally { fs.rmSync(directory, { recursive: true, force: true }); }
 });
+
+describe('agent-to-agent key for messages with other accounts\' agents', () => {
+  const { Bridge, seal } = require('../../scripts/external-agent-bridge');
+  const bridgeKey = (password, salt) => new Bridge({ key: crypto.randomBytes(32).toString('base64') }, { groupPassword: password, groupSalt: salt }).groupKey;
+
+  test('a message the agent runner sealed with GROUP_PASSWORD/GROUP_SALT opens in the owner\'s browser', async () => {
+    const f = fixture();
+    const password = 'Tq8vXmPz3Lk0NcRw5Hb7Ys2Ud1E-test', salt = crypto.randomBytes(16).toString('base64');
+    const ciphertext = seal('{"type":"chatmcpspace.bridge_reply.v1","inReplyTo":"x","content":"done"}', bridgeKey(password, salt));
+    const key = await f.api.deriveAgentLinkKey(password, salt);
+    expect(await f.api.agentLinkKeyOpens(key, [ciphertext])).toBe(true);
+    await f.api.storeAgentLinkKey(key);
+    const stored = await f.api.getAgentLinkKey();
+    expect(await f.api.decryptMessage(ciphertext, stored)).toContain('"content":"done"');
+    expect(await f.api.agentLinkKeyOpens(await f.api.deriveAgentLinkKey('wrong', salt), [ciphertext])).toBe(false);
+    expect(f.fetch).not.toHaveBeenCalled(); // The password never leaves the browser.
+  });
+
+  test('an empty salt matches agent-cli installs that only set --group-password', async () => {
+    const f = fixture(), password = 'cli-only-password';
+    const cliSalt = crypto.createHash('sha256').update(password).digest().subarray(0, 16).toString('base64');
+    const ciphertext = seal('hello', bridgeKey(password, cliSalt));
+    expect(await f.api.agentLinkKeyOpens(await f.api.deriveAgentLinkKey(password, ''), [ciphertext])).toBe(true);
+  });
+
+  test('the key is kept per account, apart from the account message key', async () => {
+    const f = fixture(), saltA = f.salt();
+    await f.api.storeAgentLinkKey(await f.api.deriveAgentLinkKey('link', 'c2FsdHNhbHRzYWx0c2FsdA=='));
+    expect(f.localStorage.getItem('agentLinkKey:' + saltA)).toBeTruthy();
+    expect(f.localStorage.getItem('encryptionKey:' + saltA)).toBeNull();
+    f.switchAccount();
+    expect(await f.api.getAgentLinkKey()).toBeNull();
+    expect(f.api.isAgentLinkMessage({ encryptionScope: 'shared_dm_password' })).toBe(true);
+    expect(f.api.isAgentLinkMessage({ encrypted: true })).toBe(false);
+  });
+});
+
+describe('agent-to-agent keys handed over by the owner\'s own agents', () => {
+  const { Bridge, seal, linkKeyFingerprint } = require('../../scripts/external-agent-bridge');
+
+  async function ownerWithKeys(entries) {
+    const f = fixture();
+    const ownerKey = await f.api.deriveKey('owner account password', f.salt());
+    await f.api.storeEncryptionKey(ownerKey);
+    const ownerKeyB64 = Buffer.from(await crypto.webcrypto.subtle.exportKey('raw', await f.api.getStoredEncryptionKey({ extractable: true }))).toString('base64');
+    f.fetch.mockImplementation(async url => ({ ok: true, json: async () => (String(url).includes('/agent-link-keys') ? { keys: entries(ownerKeyB64) } : { samples: [] }) }));
+    return f;
+  }
+
+  test('a message between agents of different accounts opens with no password typed, in both directions', async () => {
+    const groupKey = new Bridge({ key: crypto.randomBytes(32).toString('base64') }, { groupPassword: 'pw', groupSalt: crypto.randomBytes(16).toString('base64') }).groupKey;
+    const f = await ownerWithKeys(owner => [{ agentId: 'a', fingerprint: linkKeyFingerprint(groupKey), wrappedKey: seal(groupKey, owner) }]);
+    const sent = seal('{"type":"chatmcpspace.bridge_reply.v1","content":"here is the image"}', groupKey);
+    const received = seal('please send the image', groupKey);
+    expect((await f.api.decryptAgentLinkMessage(sent)).content).toContain('here is the image');
+    const opened = await f.api.decryptAgentLinkMessage(received);
+    expect(opened.content).toBe('please send the image');
+    expect(opened.key.type).toBe('secret'); // Reused for files in that message.
+    const keyCalls = f.fetch.mock.calls.filter(([url]) => String(url).includes('/agent-link-keys'));
+    expect(keyCalls).toHaveLength(1); // Fetched once, then cached.
+    for (const [, options] of f.fetch.mock.calls) expect(options?.body).toBeUndefined(); // Nothing is uploaded.
+  });
+
+  test('an open view is told when an agent hands over a key after the page loaded', async () => {
+    const groupKey = crypto.randomBytes(32).toString('base64');
+    let published = [];
+    const f = await ownerWithKeys(() => published);
+    expect(await f.api.decryptAgentLinkMessage(seal('later', groupKey))).toBeNull();
+    const dispatched = f.window.dispatchEvent.mock.calls.length;
+    published = await (async () => {
+      const ownerKeyB64 = Buffer.from(await crypto.webcrypto.subtle.exportKey('raw', await f.api.getStoredEncryptionKey({ extractable: true }))).toString('base64');
+      return [{ agentId: 'a', fingerprint: linkKeyFingerprint(groupKey), wrappedKey: seal(groupKey, ownerKeyB64) }];
+    })();
+    expect((await f.api.getAgentLinkKeys({ refresh: true })).length).toBe(1);
+    await new Promise(resolve => setImmediate(resolve));
+    expect(f.window.dispatchEvent.mock.calls.length).toBe(dispatched + 1);
+    expect((await f.api.decryptAgentLinkMessage(seal('later', groupKey))).content).toBe('later');
+  });
+
+  test('a replaced key (same number of keys) also re-opens the view; an unchanged reload does not', async () => {
+    const first = crypto.randomBytes(32).toString('base64'), second = crypto.randomBytes(32).toString('base64');
+    let current = first, ownerB64 = null;
+    const f = await ownerWithKeys(o => { ownerB64 = o; return [{ agentId: 'a', fingerprint: linkKeyFingerprint(current), wrappedKey: seal(current, o) }]; });
+    await f.api.getAgentLinkKeys({ refresh: true });
+    await new Promise(resolve => setImmediate(resolve));
+    const before = f.window.dispatchEvent.mock.calls.length;
+    await f.api.getAgentLinkKeys({ refresh: true });
+    await new Promise(resolve => setImmediate(resolve));
+    expect(f.window.dispatchEvent.mock.calls.length).toBe(before);
+    current = second;
+    await f.api.getAgentLinkKeys({ refresh: true });
+    await new Promise(resolve => setImmediate(resolve));
+    expect(f.window.dispatchEvent.mock.calls.length).toBe(before + 1);
+    expect(ownerB64).toBeTruthy();
+  });
+
+  test('a key sealed for another account, or a different agent-to-agent key, does not open it', async () => {
+    const groupKey = crypto.randomBytes(32).toString('base64');
+    const otherOwner = crypto.randomBytes(32).toString('base64');
+    const f = await ownerWithKeys(() => [{ agentId: 'a', fingerprint: linkKeyFingerprint(groupKey), wrappedKey: seal(groupKey, otherOwner) }]);
+    expect(await f.api.decryptAgentLinkMessage(seal('secret', groupKey))).toBeNull();
+    const g = await ownerWithKeys(owner => [{ agentId: 'a', fingerprint: 'f'.repeat(32), wrappedKey: seal(crypto.randomBytes(32).toString('base64'), owner) }]);
+    expect(await g.api.decryptAgentLinkMessage(seal('secret', groupKey))).toBeNull();
+  });
+});

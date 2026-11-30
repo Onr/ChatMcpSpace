@@ -41,6 +41,13 @@
         // Bind event handlers
         if (!eventHandlersBound) {
             bindEventHandlers();
+            // Reload so messages with other accounts' agents open with the new key.
+            window.addEventListener('agent-link:unlocked', async () => {
+                await fetchAndRenderConnections();
+                const conn = activeConversation && currentConnections.find(item =>
+                    item.agent1Id === activeConversation.agent1Id && item.agent2Id === activeConversation.agent2Id);
+                if (conn) showConversation(conn);
+            });
             eventHandlersBound = true;
         }
 
@@ -426,13 +433,25 @@
             const decryptedMessages = [];
 
             for (const msg of messages) {
+                // Messages with another account's agent open with the key the
+                // user's own agent handed over; nothing to type.
+                const agentLinkScoped = window.E2EEncryption?.isAgentLinkMessage?.(msg) === true;
+                const key = encryptionKey;
                 let messageIsEncrypted = msg.content === null && msg.encrypted === true;
-                if (msg.content && typeof msg.content === 'string' && looksLikeEncryptedTextForAgent(msg.content)) {
-                    if (encryptionKey && window.E2EEncryption && typeof window.E2EEncryption.decryptMessage === 'function') {
+                if (agentLinkScoped && msg.content && typeof msg.content === 'string' && looksLikeEncryptedTextForAgent(msg.content)) {
+                    const opened = await window.E2EEncryption.decryptAgentLinkMessage?.(msg.content, msg);
+                    if (opened) {
+                        msg.content = opened.content;
+                        msg.wasEncrypted = true;
+                    } else {
+                        messageIsEncrypted = true;
+                    }
+                } else if (msg.content && typeof msg.content === 'string' && looksLikeEncryptedTextForAgent(msg.content)) {
+                    if (key && window.E2EEncryption && typeof window.E2EEncryption.decryptMessage === 'function') {
                         try {
                             const parts = msg.content.split(':');
                             if (parts.length === 3) {
-                                msg.content = await window.E2EEncryption.decryptMessage(msg.content, encryptionKey);
+                                msg.content = await window.E2EEncryption.decryptMessage(msg.content, key);
                                 msg.wasEncrypted = true;
                             }
                         } catch (e) {
@@ -446,6 +465,7 @@
                 if (messageIsEncrypted) {
                     msg.content = '🔐';
                     msg.isEncryptedPlaceholder = true;
+                    if (agentLinkScoped) msg.agentLinkLocked = true;
                 }
 
                 decryptedMessages.push(msg);
@@ -485,7 +505,17 @@
         const time = new Date(msg.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 
         let contentHtml;
-        if (msg.isEncryptedPlaceholder) {
+        if (msg.isEncryptedPlaceholder && msg.agentLinkLocked) {
+            contentHtml = `
+                <div class="encrypted-message-placeholder">
+                    <div class="encrypted-message-icon">🔐</div>
+                    <div class="encrypted-message-text">
+                        <span class="encrypted-message-title">Message with another account's agent</span>
+                        <span class="text-xs text-slate-400">This opens by itself once your agent is updated and running.</span>
+                    </div>
+                </div>
+            `;
+        } else if (msg.isEncryptedPlaceholder) {
             const buttonHtml = typeof window.showDecryptionPasswordModal === 'function'
                 ? '<button type="button" class="encrypted-set-password-btn" onclick="showDecryptionPasswordModal()">Set Password to Decrypt</button>'
                 : '';

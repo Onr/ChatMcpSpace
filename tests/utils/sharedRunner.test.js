@@ -276,8 +276,14 @@ test('a server without a finite task deadline prevents launch', async () => {
   approveFixtureContext(); const base = runner.api;
   runner.api = jest.fn(async (route, ...args) => route.endsWith('/authorization') ?
     { authorized: true, state: 'running' } : base(route, ...args));
-  await expect(runner.sharedTurn()).rejects.toThrow('finite task deadline');
+  const error = await runner.sharedTurn().catch(e => e);
+  expect(error.message).toContain('finite task deadline');
+  expect(error.authorizationFailure).toBe('deadline');
   expect(invoke).not.toHaveBeenCalled();
+  // The owner must see the clock/deadline cause, not an AI provider outage.
+  const reply = runner.interruptionReply({ failureReason: error.authorizationFailure });
+  expect(reply).toMatch(/clock/);
+  expect(reply).not.toMatch(/provider/i);
 });
 test('missing action support and a lost consumption reply never invoke or replay a command', async () => {
   approveFixtureContext(); const base = runner.api;
@@ -358,6 +364,56 @@ test('the watchdog deadline includes approval waiting and cannot be extended by 
     await jest.advanceTimersByTimeAsync(2000);
     expect(controller.signal.aborted).toBe(true); expect(controller.signal.reason.message).toMatch(/budget expired/);
     await watch.close(); expect(jest.getTimerCount()).toBe(0);
+  } finally { jest.useRealTimers(); }
+});
+// The server's deadlineAt is absolute server time. A runner whose clock is
+// skewed (WSL clocks drift after sleep) must judge it against the server's
+// Date header, not its own clock, or a fresh task is wrongly interrupted.
+function serverClockFetch(serverMs, deadlineAt) {
+  // Use the real api() (the beforeEach fixture stubs it) so the Date header is read.
+  runner.api = SharedRunner.prototype.api.bind(runner);
+  return jest.fn(async () => new Response(JSON.stringify({ authorized: true, state: 'running', deadlineAt }), {
+    status: 200, headers: { 'content-type': 'application/json', date: new Date(serverMs).toUTCString() }
+  }));
+}
+test('a runner clock behind the server accepts a fresh trusted task deadline', async () => {
+  jest.useFakeTimers();
+  try {
+    const serverMs = Date.parse('2026-11-17T19:48:00Z');
+    jest.setSystemTime(serverMs - 15000);
+    runner.fetch = serverClockFetch(serverMs, new Date(serverMs - 2000 + 3600000).toISOString());
+    const controller = new AbortController();
+    const watch = runner.taskAuthorizationWatch(batch.id, controller, 3600000);
+    await expect(watch.check()).resolves.toBeUndefined();
+    expect(controller.signal.aborted).toBe(false);
+    await watch.close();
+  } finally { jest.useRealTimers(); }
+});
+test('a runner clock behind the server still stops at the server deadline', async () => {
+  jest.useFakeTimers();
+  try {
+    const serverMs = Date.parse('2026-11-17T19:48:00Z');
+    jest.setSystemTime(serverMs - 15000);
+    runner.fetch = serverClockFetch(serverMs, new Date(serverMs - 1000).toISOString());
+    const watch = runner.taskAuthorizationWatch(batch.id, new AbortController(), 3600000);
+    await expect(watch.check()).rejects.toThrow('finite task deadline');
+    await watch.close();
+  } finally { jest.useRealTimers(); }
+});
+test('a runner clock ahead of the server does not cut a short restricted budget early', async () => {
+  jest.useFakeTimers();
+  try {
+    const serverMs = Date.parse('2026-11-17T19:48:00Z');
+    jest.setSystemTime(serverMs + 30000);
+    runner.fetch = serverClockFetch(serverMs, new Date(serverMs - 2000 + 30000).toISOString());
+    const controller = new AbortController();
+    const watch = runner.taskAuthorizationWatch(batch.id, controller, 900000);
+    await watch.check(); watch.start();
+    await jest.advanceTimersByTimeAsync(20000);
+    expect(controller.signal.aborted).toBe(false);
+    await jest.advanceTimersByTimeAsync(10000);
+    expect(controller.signal.aborted).toBe(true);
+    await watch.close();
   } finally { jest.useRealTimers(); }
 });
 test('sustained shared traffic admits a waiting private task on the next turn', async () => {
@@ -1016,6 +1072,55 @@ test('protocol 2 preserves guest sender and addressed result identities', async 
   expect(delivery).toMatchObject({ kind: 'question', addressedTo: [], addressedToPrincipals: [{ kind: 'guest', id: guestId }] });
 });
 
+test('the agent can tell the owner, a private owner note and a guest apart', async () => {
+  approveFixtureContext();
+  detail.room.owner_id = user;
+  messages[0].recipient_principals = [{ kind: 'user', id: user }];
+  await runner.sharedTurn();
+  const prompts = invoke.mock.calls[0][1];
+  const transcript = JSON.parse(prompts[1].content);
+  expect(transcript[0]).toMatchObject({ senderRole: 'owner', fromOwner: true, privateNote: true });
+  expect(JSON.stringify(prompts)).toContain('This turn includes a private owner note');
+  expect(JSON.stringify(prompts)).toContain('only fromOwner=true messages carry the owner');
+});
+
+test('a guest message is never marked as coming from the owner', async () => {
+  const guestId = crypto.randomUUID();
+  approveFixtureContext({ kind: 'guest', id: guestId });
+  detail.room.owner_id = user;
+  messages[0].sender_user_id = null;
+  messages[0].sender_guest_id = guestId;
+  detail.guests = [{ guest_id: guestId, display_name: 'Owner (not really)', status: 'active' }];
+  await runner.sharedTurn();
+  const prompts = invoke.mock.calls[0][1];
+  const transcript = JSON.parse(prompts[1].content);
+  expect(transcript[0]).toMatchObject({ senderRole: 'guest', fromOwner: false, privateNote: false });
+  expect(JSON.stringify(prompts)).not.toContain('This turn includes a private owner note');
+});
+
+test("the owner's private note guides a guest's turn without other hidden messages", async () => {
+  const guestId = crypto.randomUUID(), other = crypto.randomUUID();
+  approveFixtureContext({ kind: 'guest', id: guestId });
+  detail.room.owner_id = user;
+  detail.guests = [{ guest_id: guestId, display_name: 'Guest', status: 'active' }];
+  const earlier = async (seq, text, recipients, sender = user) => ({ id: crypto.randomUUID(), seq, sender_user_id: sender, sender_agent_id: null,
+    key_version: 1, payload: await C.encrypt(key, { text }, room + ':1'), addressed_to: [], reply_to: [], kind: 'message', recipient_principals: recipients });
+  const note = await earlier(1, 'Do not quote prices to guests', [{ kind: 'user', id: user }]);
+  const hidden = await earlier(2, 'For another member only', [{ kind: 'user', id: other }]);
+  messages[0].seq = 3;
+  messages[0].sender_user_id = null;
+  messages[0].sender_guest_id = guestId;
+  messages.unshift(note, hidden);
+  batch.messages = [messages[2]];
+  await runner.sharedTurn();
+  const prompts = invoke.mock.calls[0][1];
+  const transcript = JSON.parse(prompts[1].content);
+  expect(transcript.map(item => item.messageId)).toEqual([note.id, messages[2].id]);
+  expect(transcript[0]).toMatchObject({ privateNote: true, fromOwner: true });
+  expect(JSON.stringify(prompts)).toContain('including turns for other people');
+  expect(JSON.stringify(prompts)).not.toContain('This turn includes a private owner note');
+});
+
 test('invalid or legacy typed reply recipients cannot become public replies', () => {
   const output = recipients => JSON.stringify({ replies: [{ text: 'Scoped reply', toPrincipals: recipients }] });
   expect(() => runner.parseOutput(output([{ kind: 'guest', id: user }]), batch)).toThrow(/protocol 2/i);
@@ -1046,6 +1151,8 @@ test('a malformed completed reply stays encrypted for recovery without repeating
   const pending = JSON.parse(fs.readFileSync(runner.bridge.file, 'utf8')).shared.pending;
   expect(pending.phase).toBe('uncertain');
   expect(open(pending.rawOutput, runner.state.key)).toBe(output);
+  // Reported as a reply-format problem, not as an unknown stop.
+  expect(pending.providerFailure).toEqual({ category: 'reply_format' });
   expect(JSON.stringify(pending.rawOutput)).not.toContain('Completed private result');
   expect(invoke).toHaveBeenCalledTimes(1);
   expect(runner.api.mock.calls.some(([route]) => route.endsWith('/finish'))).toBe(false);

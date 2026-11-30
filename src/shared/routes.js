@@ -6,6 +6,7 @@ const s = require('./service');
 const authorization = require('./authorization');
 const guest = require('./guestService');
 const tasks = require('./taskAuthority');
+const keyRecovery = require('./keyRecoveryService');
 const db = require('../db/connection');
 const bcrypt = require('bcrypt');
 const { guestUnlockRateLimiter } = require('../middleware/guestRateLimit');
@@ -96,6 +97,7 @@ users.delete('/guest-shares/:share', guestEnabled, wrap(r => guest.updateOwnerSh
 users.put('/guest-shares/:share/agents', guestEnabled, wrap(r => guest.replaceShareAgents(r.user.userId, r.params.share, r.body)));
 users.delete('/guest-shares/:share/guests/:guest', guestEnabled, wrap(r => guest.removeGuest(r.user.userId, r.params.share, r.params.guest)));
 users.post('/guest-shares/:share/keys', guestEnabled, wrap(r => guest.provisionGuestKeys(r.user.userId, r.params.share, r.body)));
+users.put('/guest-shares/:share/link-keys', guestEnabled, wrap(r => guest.storeLinkKeys(r.user.userId, r.params.share, r.body)));
 // A signed-in visitor asks for access through a guest link (see views/guest-shared.ejs).
 users.post('/link-requests', guestEnabled, guestUnlockRateLimiter, wrap(async r => {
   const secret = r.body?.linkSecret;
@@ -113,6 +115,11 @@ users.post('/:room/access-requests/:request/approve', guestEnabled, wrap(r => s.
 users.delete('/:room/access-requests/:request', guestEnabled, wrap(r => s.decideAccountRequest(r.user.userId, r.params.room, r.params.request, false)));
 users.post('/:room/guests/:guest/approve', guestEnabled, wrap(r => s.approveGuest(r.user.userId, r.params.room, r.params.guest)));
 users.post('/:room/members/:user/recover', wrap(r => s.approveRecovery(r.user.userId, r.params.room, r.params.user)));
+// Owner-only browser recovery of an agent's account message key. Sealed
+// envelopes only; see keyRecoveryService.js.
+users.get('/key-recovery', wrap(r => keyRecovery.ownerRequests(r.user.userId)));
+users.get('/key-recovery/identities', wrap(r => keyRecovery.ownerIdentities(r.user.userId)));
+users.post('/key-recovery/:request', wrap(r => keyRecovery.deliver(r.user.userId, r.params.request, r.body)));
 users.get('/', wrap(r => s.list(r.user.userId)));
 users.post('/', wrap(r => s.create(r.user.userId, r.body)));
 users.post('/:room/invitations', wrap(r => s.invite(r.user.userId, r.params.room, r.body)));
@@ -128,8 +135,8 @@ users.put('/:room/agent-messaging', wrap(r => {
 users.get('/:room', wrap(r => s.get(r.user.userId, r.params.room)));
 users.get('/:room/sharing', wrap(r => s.sharingSettings(r.user.userId, r.params.room)));
 users.put('/:room/sharing', wrap(r => {
-  s.check(typeof r.body?.enabled === 'boolean', 400, 'enabled must be a boolean');
-  return s.sharingSettings(r.user.userId, r.params.room, r.body.enabled);
+  s.check(typeof r.body?.enabled === 'boolean' || typeof r.body?.shareHistory === 'boolean', 400, 'enabled or shareHistory must be a boolean');
+  return s.sharingSettings(r.user.userId, r.params.room, r.body.enabled, r.body.shareHistory);
 }));
 users.post('/:room/keys', wrap(r => s.provision(r.user.userId, r.params.room, r.body)));
 users.get('/:room/messages', wrap(r => s.history(r.user.userId, r.params.room, r.query.after || 0,
@@ -210,6 +217,11 @@ agents.post('/batches/:batch/interrupted', wrap(r => s.interrupt(r.sharedAgentId
 agents.post('/batches/:batch/finish', wrap(r => s.finish(r.sharedAgentId, r.sharedRuntimeId, r.params.batch, r.body, r.sharedCredentialId)));
 agents.post('/batches/:batch/read', wrap(r => s.markBatchRead(r.sharedAgentId, r.sharedRuntimeId, r.params.batch, r.body, r.sharedCredentialId)));
 agents.get('/batches/:batch', wrap(r => s.agentBatch(r.sharedAgentId, r.sharedRuntimeId, r.params.batch, r.sharedCredentialId)));
+agents.post('/key-recovery', requireCurrentRuntime, wrap(r => keyRecovery.openRequest(r.sharedAgentId, r.sharedRuntimeId, r.body)));
+agents.get('/key-recovery', requireCurrentRuntime, wrap(r => keyRecovery.runnerRequest(r.sharedAgentId, r.sharedRuntimeId)));
+agents.get('/key-recovery/identity-pin', requireCurrentRuntime, wrap(r => keyRecovery.runnerPin(r.sharedAgentId, r.sharedRuntimeId)));
+agents.put('/key-recovery/identity-pin', requireCurrentRuntime, wrap(r => keyRecovery.runnerSavePin(r.sharedAgentId, r.sharedRuntimeId, r.body)));
+agents.post('/key-recovery/:request/result', requireCurrentRuntime, wrap(r => keyRecovery.runnerResult(r.sharedAgentId, r.sharedRuntimeId, r.params.request, r.body)));
 const taskRuntime = r => ({ agentId: r.sharedAgentId, runtimeId: r.sharedRuntimeId, credentialId: r.sharedCredentialId });
 agents.get('/tasks/:task/authorization', wrap(r => tasks.authorize(taskRuntime(r), r.params.task)));
 agents.post('/tasks/:task/actions', wrap(r => tasks.propose(taskRuntime(r), r.params.task, r.body)));

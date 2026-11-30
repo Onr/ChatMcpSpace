@@ -37,6 +37,7 @@ describe('modelCatalog', () => {
     expect(catalog.claude.some(m => m.value === 'claude-opus-5')).toBe(true);
     expect(catalog.claude.some(m => m.value === 'claude-fable-5')).toBe(true);
     expect(catalog.claude.some(m => m.value === 'claude-fable-5-1')).toBe(true);
+    expect(catalog.claude.some(m => m.value === 'claude-fable-5-2')).toBe(true);
     expect(catalog.claude.some(m => m.value === 'claude-mythos-5-1')).toBe(true);
     expect(catalog.claude.some(m => m.value === 'claude-opus-5-5')).toBe(true);
     expect(catalog.claude.some(m => m.value === 'claude-mythos-5')).toBe(true);
@@ -49,10 +50,25 @@ describe('modelCatalog', () => {
     // agy rejects dotted IDs like claude-opus-4.8 and gemini-3.1-pro.
     expect(catalog.antigravity.some(m => m.value === 'claude-opus-4.8')).toBe(false);
     expect(catalog.antigravity.some(m => m.value === 'claude-opus-4-6-thinking')).toBe(false);
+    expect(catalog.antigravity.some(m => m.value === 'gemini-4-carbon')).toBe(true);
+    expect(catalog.antigravity.some(m => m.value === 'gemini-4-neon-high')).toBe(true);
+    expect(catalog.antigravity.some(m => m.value === 'gemini-4-neon-xhigh')).toBe(true);
+    expect(catalog.antigravity.some(m => m.value === 'gemini-4-hydrogen-high')).toBe(true);
+    expect(catalog.antigravity.some(m => m.value === 'gemini-4-hydrogen-low')).toBe(true);
+    expect(catalog.codex.some(m => m.value === 'gpt-6.2-sol')).toBe(true);
+    expect(catalog.codex.some(m => m.value === 'gpt-6.2-astra')).toBe(true);
+    expect(catalog.openai.some(m => m.value === 'gpt-6.2-sol')).toBe(true);
+    expect(catalog.openai.some(m => m.value === 'gpt-6.2-astra')).toBe(true);
+    expect(catalog.antigravity.some(m => m.value === 'gemini-4-carbon-high')).toBe(true);
     expect(catalog.antigravity.some(m => m.value === 'gemini-4-argon-high')).toBe(true);
+    expect(catalog.antigravity.some(m => m.value === 'claude-fable-5-2')).toBe(true);
+    expect(catalog.antigravity.some(m => m.value === 'claude-fable-5-2-high')).toBe(true);
     expect(catalog.antigravity.some(m => m.value === 'claude-opus-5-5')).toBe(true);
     expect(catalog.claude.some(m => m.value === 'claude-haiku-5-5')).toBe(true);
+    expect(catalog.gemini.some(m => m.value === 'gemini-4-carbon')).toBe(true);
     expect(catalog.gemini.some(m => m.value === 'gemini-4-argon')).toBe(true);
+    expect(catalog.openrouter.some(m => m.value === 'anthropic/claude-fable-5.2')).toBe(true);
+    expect(catalog.openrouter.some(m => m.value === 'google/gemini-4-carbon')).toBe(true);
     expect(catalog.openrouter.some(m => m.value === 'google/gemini-4-argon')).toBe(true);
     expect(catalog.antigravity.some(m => m.value === 'gemini-3.8-flash')).toBe(true);
     expect(catalog.pi.some(m => m.value === 'default')).toBe(true);
@@ -118,7 +134,7 @@ describe('modelCatalog', () => {
     expect(getProviderModelCatalog(userId).claude.some(m => m.value === 'claude-opus-5-5')).toBe(true);
   });
 
-  it('stops offering a model the provider rejected even when later CLI syncs list it again', () => {
+  it('keeps rejected models hidden until an authoritative account refresh restores them', () => {
     const listed = ['gpt-6.1-sol', 'gpt-6-astra', 'gpt-6.1-terra'].map(value => ({ value, label: value }));
     updateProviderModelsForUser(userId, 'codex', listed, 'cli-metadata', { rejected: ['gpt-6.1-sol', 'default', 42] });
     updateProviderModelsForUser(userId, 'codex', listed, 'cli-metadata', { rejected: ['gpt-6.1-terra'] });
@@ -127,14 +143,35 @@ describe('modelCatalog', () => {
     // Rejections also hide built-in fallbacks, and expire so a re-enabled model returns.
     updateProviderModelsForUser(userId, 'codex', listed, 'public-catalog');
     expect(getProviderModelCatalog(userId).codex.some(m => ['gpt-6.1-sol', 'gpt-6.1-terra'].includes(m.value))).toBe(false);
-    const cache = JSON.parse(fs.readFileSync(cacheFile, 'utf8'));
-    cache.codex.rejected.forEach(row => { row.at = '2020-01-01T00:00:00.000Z'; });
-    fs.writeFileSync(cacheFile, JSON.stringify(cache));
-    expect(getProviderModelCatalog(userId).codex.some(m => m.value === 'gpt-6.1-sol')).toBe(true);
+    updateProviderModelsForUser(userId, 'codex', listed, 'cli-metadata', { clearRejected: true });
+    expect(getProviderModelCatalog(userId).codex.map(m => m.value))
+      .toEqual(['default', 'gpt-6.1-sol', 'gpt-6-astra', 'gpt-6.1-terra']);
   });
 
   it('keeps the built-in Codex list when the sync is not from the provider CLI', () => {
     updateProviderModelsForUser(userId, 'codex', [{ value: 'gpt-6-astra', label: 'x' }], 'public-catalog');
     expect(getProviderModelCatalog(userId).codex.some(m => m.value === 'gpt-6.1-terra')).toBe(true);
+  });
+
+  it('does not let older or versionless Codex runners replace a newer account roster', () => {
+    const newer = ['gpt-6.1-sol', 'gpt-6-astra', 'gpt-6.1-terra'].map(value => ({ value, label: value }));
+    const older = ['gpt-6-astra', 'gpt-5.6-sol'].map(value => ({ value, label: value }));
+
+    updateProviderModelsForUser(userId, 'codex', newer, 'cli-metadata', {
+      clearRejected: true,
+      clientVersion: '0.167.2'
+    });
+    const olderResult = updateProviderModelsForUser(userId, 'codex', older, 'cli-metadata', {
+      clearRejected: true,
+      clientVersion: '0.166.0'
+    });
+    const legacyResult = updateProviderModelsForUser(userId, 'codex', older, 'cli-online', {
+      clearRejected: true
+    });
+
+    expect(olderResult).toMatchObject({ updated: true, ignored: true, reason: 'older_client_version' });
+    expect(legacyResult).toMatchObject({ updated: true, ignored: true, reason: 'missing_client_version' });
+    expect(getProviderModelCatalog(userId).codex.map(model => model.value))
+      .toEqual(['default', 'gpt-6.1-sol', 'gpt-6-astra', 'gpt-6.1-terra']);
   });
 });

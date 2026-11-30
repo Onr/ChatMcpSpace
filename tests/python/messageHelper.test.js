@@ -65,7 +65,7 @@ ${body}
 
   return spawnSync('python3', ['-c', code], {
     cwd: cwd || path.dirname(helperPath),
-    env: { ...process.env, ...env },
+    env: { ...process.env, GROUP_PASSWORD: '', GROUP_SALT: '', CHATSPACE_SHARED_A2A_RUNTIME: '', ...env },
     encoding: 'utf8'
   });
 }
@@ -1035,7 +1035,7 @@ describe('shared-agent DM encryption', () => {
 address = "11111111-1111-4111-8111-111111111111"
 mod.discover_agents = lambda: {"agents": [{"shared": True, "address": address}]}
 sent = []
-mod._api_request = lambda method, path, payload: sent.append(payload) or {"status": "sent"}
+mod._api_request = lambda method, path, payload: {"stored": True} if path == "/agent/link-key" else (sent.append(payload) or {"status": "sent"})
 mod.Config.group_password = ""
 mod.Config.group_salt = ""
 blocked = mod.send_dm(address, "Do the task")

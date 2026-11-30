@@ -481,6 +481,27 @@ describe('User API routes (messaging)', () => {
     await pool.end();
   });
 
+  it('GET /api/user/messages/:agentId marks DMs with another account\'s agent for the agent-to-agent key', async () => {
+    const { app, query, pool, userId } = await createUserApiTestContext();
+    const { userId: otherUserId } = await seedUser(query, { email: 'other@example.com' });
+    const mine = uuidv4(), sibling = uuidv4(), peer = uuidv4();
+    await query('INSERT INTO agents (agent_id, user_id, agent_name, position) VALUES ($1, $2, $3, 1), ($4, $2, $5, 2), ($6, $7, $8, 1)',
+      [mine, userId, 'Alpha', sibling, 'Beta', peer, otherUserId, 'Peer']);
+    const crossSent = uuidv4(), crossReceived = uuidv4(), sameAccount = uuidv4();
+    await query(`INSERT INTO agent_messages (agent_message_id, sender_agent_id, recipient_agent_id, content, encrypted, priority) VALUES
+      ($1, $4, $5, 'a:b:sent', TRUE, 0), ($2, $5, $4, 'a:b:received', TRUE, 0), ($3, $4, $6, 'a:b:sibling', TRUE, 0)`,
+      [crossSent, crossReceived, sameAccount, mine, peer, sibling]);
+
+    const res = await request(app).get(`/api/user/messages/${mine}`).expect(200);
+    const byId = new Map(res.body.messages.map(entry => [entry.messageId, entry]));
+    expect(byId.get(crossSent)).toMatchObject({ type: 'agent_dm_sent', content: 'a:b:sent', encryptionScope: 'shared_dm_password' });
+    expect(byId.get(crossReceived)).toMatchObject({ type: 'agent_dm_received', content: 'a:b:received', encryptionScope: 'shared_dm_password' });
+    expect(byId.get(sameAccount).type).toBe('agent_dm_sent');
+    expect(byId.get(sameAccount).encryptionScope).toBeUndefined();
+
+    await pool.end();
+  });
+
   it('GET /api/user/messages/all includes runCommand for merged agent messages', async () => {
     const { app, query, pool, userId } = await createUserApiTestContext();
 
@@ -714,6 +735,40 @@ describe('User API routes (messaging)', () => {
     expect(queued.content).toMatch(/self-update package queued/i);
     expect(queued.content).not.toContain(queuedPayload);
 
+    await pool.end();
+  });
+});
+
+describe('agent-to-agent keys for the owner\'s browser', () => {
+  afterEach(() => { jest.resetModules(); jest.clearAllMocks(); });
+
+  it('GET /api/user/agent-link-keys returns only keys of agents this account owns', async () => {
+    const { app, query, pool, userId } = await createUserApiTestContext();
+    const { userId: otherUserId } = await seedUser(query, { email: 'link-peer@example.com' });
+    const mine = uuidv4(), peer = uuidv4();
+    await query('INSERT INTO agents (agent_id, user_id, agent_name, position) VALUES ($1, $2, $3, 1), ($4, $5, $6, 1)', [mine, userId, 'Alpha', peer, otherUserId, 'Peer']);
+    const linkKeys = require('../../src/services/agentLinkKeyService');
+    await linkKeys.store(mine, 'a'.repeat(32), 'aXY=:dGFn:bWluZQ==');
+    await linkKeys.store(peer, 'a'.repeat(32), 'aXY=:dGFn:cGVlcg==');
+    const res = await request(app).get('/api/user/agent-link-keys').expect(200);
+    expect(res.headers['cache-control']).toBe('no-store');
+    expect(res.body.keys).toEqual([{ agentId: mine, fingerprint: 'a'.repeat(32), wrappedKey: 'aXY=:dGFn:bWluZQ==' }]);
+    await pool.end();
+  });
+
+  it('files in a DM with another account\'s agent come with a download link for the owner', async () => {
+    const { app, query, pool, userId } = await createUserApiTestContext();
+    const { userId: otherUserId } = await seedUser(query, { email: 'file-peer@example.com' });
+    const mine = uuidv4(), peer = uuidv4(), messageId = uuidv4(), attachmentId = uuidv4();
+    await query('INSERT INTO agents (agent_id, user_id, agent_name, position) VALUES ($1, $2, $3, 1), ($4, $5, $6, 1)', [mine, userId, 'Alpha', peer, otherUserId, 'Peer']);
+    await query("INSERT INTO agent_messages (agent_message_id, sender_agent_id, recipient_agent_id, content, encrypted, priority) VALUES ($1, $2, $3, 'a:b:c', TRUE, 0)", [messageId, peer, mine]);
+    await query(`INSERT INTO attachments (attachment_id, agent_id, content_type, file_name, size_bytes, storage_provider, storage_key, encrypted, iv_base64, auth_tag_base64, uploaded_by)
+      VALUES ($1, $2, 'image/jpeg', 'photo.jpg', 9, 'local', 'k', TRUE, 'aXY=', 'dGFn', 'agent')`, [attachmentId, peer]);
+    await query('INSERT INTO agent_message_attachments (agent_message_id, attachment_id, attachment_order) VALUES ($1, $2, 0)', [messageId, attachmentId]);
+    const res = await request(app).get(`/api/user/messages/${mine}`).expect(200);
+    const dm = res.body.messages.find(entry => entry.messageId === messageId);
+    expect(dm).toMatchObject({ type: 'agent_dm_received', encryptionScope: 'shared_dm_password' });
+    expect(dm.attachments).toEqual([expect.objectContaining({ attachmentId, fileName: 'photo.jpg', downloadUrl: `/api/user/attachments/${attachmentId}` })]);
     await pool.end();
   });
 });

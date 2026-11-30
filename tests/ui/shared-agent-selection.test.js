@@ -347,3 +347,101 @@ test('creates with the chosen owned ready agent and retains server authorization
   expect(element('sharedTitle').textContent).toBe('New chat');
   expect(element('sharedError').textContent).toBe('');
 });
+
+test('a locked shared identity explains the password step instead of an unclear unlock error', async () => {
+  setup();
+  dom.window.getStoredEncryptionKey = jest.fn().mockResolvedValue(null);
+  dom.window.SharedCrypto.deviceKey = jest.fn().mockResolvedValue(null);
+  element('sharedUnlock').elements.displayName.value = 'Owner';
+  submit('sharedUnlock');
+  await settle();
+  const text = element('sharedError').textContent;
+  expect(element('sharedWorkspace').hidden).toBe(true);
+  expect(text).toMatch(/agent encryption password/);
+  expect(text).toMatch(/\/dashboard/);
+  expect(text).not.toMatch(/Unlock its existing key/);
+});
+
+test('an identity sealed in another browser names that case and what recovery does', async () => {
+  setup();
+  dom.window.SharedCrypto.privateKey = jest.fn().mockRejectedValue(new Error('wrong key'));
+  dom.window.SharedCrypto.deviceKey = jest.fn().mockResolvedValue(null);
+  element('sharedUnlock').elements.displayName.value = 'Owner';
+  submit('sharedUnlock');
+  await settle();
+  const text = element('sharedError').textContent;
+  expect(element('sharedWorkspace').hidden).toBe(true);
+  expect(text).toMatch(/still locked to the browser where sharing was first set up/);
+  expect(text).toMatch(/works in any browser/);
+  expect(text).toMatch(/Recover shared encryption access/);
+  // The phrase is a real link that jumps to the recovery section, which opens.
+  const link = element('sharedError').querySelector('a');
+  expect(link.getAttribute('href')).toBe('#recover');
+  expect(link.textContent).toBe('Recover shared encryption access');
+  const recovery = element('recover');
+  expect(recovery.tagName).toBe('DETAILS');
+  expect(recovery.open).toBe(true);
+  expect(recovery.classList.contains('chat-recovery-highlight')).toBe(true);
+  expect(recovery.contains(element('sharedRecover'))).toBe(true);
+  recovery.open = false;
+  link.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true, cancelable: true }));
+  expect(recovery.open).toBe(true);
+});
+
+test('opening /shared#recover opens and highlights the recovery section', () => {
+  setup({ search: '#recover' });
+  const recovery = element('recover');
+  expect(recovery.open).toBe(true);
+  expect(recovery.classList.contains('chat-recovery-highlight')).toBe(true);
+  expect(recovery.textContent).toMatch(/only manager cannot be approved/);
+});
+
+test('ordinary errors stay plain text and the recovery section stays closed', async () => {
+  setup();
+  dom.window.getStoredEncryptionKey = jest.fn().mockResolvedValue(null);
+  dom.window.SharedCrypto.deviceKey = jest.fn().mockResolvedValue(null);
+  element('sharedUnlock').elements.displayName.value = 'Owner';
+  submit('sharedUnlock');
+  await settle();
+  expect(element('sharedError').querySelector('a')).toBeNull();
+  expect(element('recover').open).toBe(false);
+});
+
+test('the Shared chats page moves a browser-sealed key to the password', async () => {
+  setup();
+  const publicKey = { kty: 'RSA', e: 'AQAB', n: 'modulus' };
+  const fetch = dom.window.fetch;
+  dom.window.fetch = jest.fn(async (url, options = {}) => {
+    if (url === '/api/user/shared/identity' && options.method !== 'PUT') return response({ private_key: { sealed: 'browser' }, public_key: publicKey });
+    if (url === '/api/user/shared/identity/private') return response({ ok: true });
+    return fetch(url, options);
+  });
+  dom.window.getStoredEncryptionKey = jest.fn().mockResolvedValue('account-key');
+  dom.window.SharedCrypto.deviceKey = jest.fn().mockResolvedValue('browser-key');
+  dom.window.SharedCrypto.decrypt = jest.fn().mockResolvedValue({ ...publicKey, d: 'secret' });
+  dom.window.SharedCrypto.encrypt = jest.fn().mockResolvedValue({ v: 1, iv: 'iv', data: 'sealed-with-password' });
+  dom.window.SharedCrypto.privateKey = jest.fn(async (key, envelope) => {
+    if (key === 'browser-key' || envelope?.data === 'sealed-with-password') return {};
+    throw new Error('wrong key');
+  });
+  await unlock();
+  const reseal = dom.window.fetch.mock.calls.find(([url]) => url === '/api/user/shared/identity/private');
+  expect(reseal[1].method).toBe('PUT');
+  expect(JSON.parse(reseal[1].body)).toEqual({ publicKey, privateKey: { v: 1, iv: 'iv', data: 'sealed-with-password' } });
+  expect(dom.window.SharedCrypto.encrypt).toHaveBeenCalledWith('account-key', expect.objectContaining({ d: 'secret' }), 'user:owner-id');
+});
+
+test('without the password the Shared chats page creates no browser-only key', async () => {
+  setup();
+  const fetch = dom.window.fetch;
+  dom.window.fetch = jest.fn(async (url, options = {}) => url === '/api/user/shared/identity' && options.method !== 'PUT' ? response(null) : fetch(url, options));
+  dom.window.getStoredEncryptionKey = jest.fn().mockResolvedValue(null);
+  dom.window.SharedCrypto.deviceKey = jest.fn().mockResolvedValue('browser-key');
+  dom.window.SharedCrypto.identity = jest.fn();
+  element('sharedUnlock').elements.displayName.value = 'Owner';
+  submit('sharedUnlock');
+  await settle();
+  expect(dom.window.SharedCrypto.deviceKey).not.toHaveBeenCalled();
+  expect(dom.window.SharedCrypto.identity).not.toHaveBeenCalled();
+  expect(element('sharedError').textContent).toMatch(/agent encryption password/);
+});

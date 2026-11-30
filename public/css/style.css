@@ -9301,7 +9301,6 @@ a.rounded-full.border-white\/10:active {
 @media (min-width: 768px) and (max-width: 1023px) and (min-height: 601px),
        (pointer: coarse) and (min-width: 768px) and (max-width: 1180px) and (min-height: 601px) {
   .dashboard-main-grid > .council-chamber {
-    order: 2;
     flex: 0 0 38% !important;
     min-width: 0 !important;
     max-width: 38% !important;

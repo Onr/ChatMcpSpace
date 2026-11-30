@@ -46,6 +46,23 @@ it('creates a native Windows agent through real registration, permissions, enrol
     expect(state.token).toMatch(/^agt_/);
     const stored = await query('SELECT scopes_json FROM agent_api_credentials WHERE agent_id=$1', [state.agentId]);
     expect(stored.rows[0].scopes_json).toContain('agent.responses.read');
+    await query(
+      `INSERT INTO user_messages (user_message_id, agent_id, content, encrypted, run_overrides)
+       VALUES ($1, $2, $3, false, $4::jsonb)`,
+      [
+        crypto.randomUUID(),
+        state.agentId,
+        'Hello',
+        JSON.stringify({ model_provider: 'codex', model: 'default', sandbox_mode: 'workspace-write', approval_mode: 'full-auto' })
+      ]
+    );
+    const inbox = await makeBridge(state, created.file, { fetchImpl }).api(`/responses?markRead=false&agentName=${encodeURIComponent(state.agentName)}`);
+    expect(inbox.runOverrides).toMatchObject({
+      model_provider: 'codex',
+      model: 'default',
+      sandbox_mode: 'workspace-write',
+      approval_mode: 'auto-edit'
+    });
   } finally {
     if (oldSharing === undefined) delete process.env.FEATURE_SHARED_CONVERSATIONS; else process.env.FEATURE_SHARED_CONVERSATIONS = oldSharing;
     fs.rmSync(root, { recursive: true, force: true }); await pool.end(); jest.resetModules(); jest.clearAllMocks();

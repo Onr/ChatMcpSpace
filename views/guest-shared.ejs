@@ -24,7 +24,7 @@
       <p>Choose a name to chat with the shared agent. No account needed.</p>
       <form id="guestUnlockForm" autocomplete="off">
         <label for="guestDisplayName">Display name</label><input id="guestDisplayName" name="displayName" maxlength="80" required autocomplete="name" placeholder="What should we call you?">
-        <label for="guestPassword">Guest access code <span class="chat-help">(if required)</span></label><input id="guestPassword" name="password" type="password" maxlength="72" autocomplete="current-password" placeholder="Code provided by the person who shared this chat">
+        <label for="guestPassword">Password <span class="chat-help">(if you were given one)</span></label><input id="guestPassword" name="password" type="password" maxlength="72" autocomplete="current-password" placeholder="Password from the person who shared this chat">
         <label for="guestRequestNote" data-request-only hidden>Message to the owner <span class="chat-help">(optional)</span></label><textarea id="guestRequestNote" name="note" maxlength="500" rows="2" data-request-only hidden placeholder="Say who you are or why you’d like access"></textarea>
         <button type="submit" class="chat-primary"><span data-join-label>Join chat</span> <span aria-hidden="true">→</span></button>
       </form>
@@ -77,6 +77,7 @@
   </main>
   <script src="<%= assetUrl('/js/shared-crypto.js') %>"></script>
   <script src="<%= assetUrl('/js/guest-crypto.js') %>"></script>
+  <script src="<%= assetUrl('/js/guest-link-keys.js') %>"></script>
   <script src="<%= assetUrl('/js/vendor/dompurify.min.js') %>"></script>
   <script src="<%= assetUrl('/js/rich-rendering.js') %>"></script>
   <script src="<%= assetUrl('/js/sharing-ui.js') %>"></script>

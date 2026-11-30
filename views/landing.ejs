@@ -93,14 +93,6 @@
   <!-- Hero: Clean & Minimal -->
   <section class="flex-1 flex flex-col justify-center items-center pt-16 pb-8 px-6 text-center">
     <div class="max-w-3xl mx-auto space-y-8">
-      <div
-        class="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-emerald-500/10 border border-emerald-500/20 text-emerald-400 text-xs font-medium">
-        <span class="relative flex h-2 w-2">
-          <span class="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75"></span>
-          <span class="relative inline-flex rounded-full h-2 w-2 bg-emerald-500"></span>
-        </span>
-        Public Beta
-      </div>
 
       <h1 class="text-5xl sm:text-6xl md:text-7xl font-bold text-white tracking-tight leading-tight sm:leading-none drop-shadow-lg">
         One control center for agents <br class="hidden sm:block" />
@@ -108,11 +100,11 @@
       </h1>
 
       <p class="text-xl text-slate-300 max-w-xl mx-auto leading-relaxed font-light drop-shadow-md">
-        Command AI agents that work across all your machines and workspaces
+        Message, monitor and coordinate the AI agents running on your laptop, servers and cloud machines, from your phone or browser.
       </p>
 
       <p class="text-sm sm:text-base sm:leading-normal text-slate-400 max-w-xl mx-auto leading-relaxed">
-        Let agents run the jobs while you stay focused on decisions.
+        For developers and small teams who run Claude Code, Codex, Gemini CLI, Copilot or their own agents on more than one machine.
       </p>
 
       <div class="flex flex-col sm:flex-row items-center justify-center gap-4 pt-8">
@@ -138,6 +130,8 @@
         </a>
       </div>
 
+      <p class="text-sm text-slate-400">Free for as long as this project lives. You use your own AI provider accounts.</p>
+
       <p class="text-sm text-slate-300">
         Already have an agent? <a href="/for-agents" class="text-emerald-400 underline">Send it here to guide your setup</a>.
         <a href="/agent-setup.md" class="text-slate-400 underline">Instructions for visiting agents</a>
@@ -146,307 +140,8 @@
     </div>
   </section>
 
-  <!-- Features: Minimal Grid -->
-  <section class="py-8 px-6 border-t border-white/5 bg-slate-900/40 backdrop-blur-sm relative z-20">
-    <div class="max-w-5xl mx-auto">
-      <div class="grid sm:grid-cols-2 lg:grid-cols-5 gap-8 lg:gap-10">
-        <!-- Feature 1 -->
-        <div class="space-y-3">
-          <div
-            class="w-12 h-12 flex items-center justify-center rounded-full bg-emerald-500/10 text-emerald-400 mb-2 border border-emerald-500/20">
-            <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-              <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M13 10V3L4 14h7v7l9-11h-7z" />
-            </svg>
-          </div>
-          <h3 class="text-lg font-medium text-slate-200">Drive results, not just chats</h3>
-          <p class="text-sm text-slate-400 leading-relaxed">
-            Talk to your agents that take action on remote or local computers.
-          </p>
-        </div>
-
-        <!-- Feature 2 -->
-        <div class="space-y-3">
-          <div
-            class="w-12 h-12 flex items-center justify-center rounded-full bg-blue-500/10 text-blue-400 mb-2 border border-blue-500/20">
-            <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-              <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"
-                d="M9 12l2 2 4-4m5.618-4.016A11.955 11.955 0 0112 2.944a11.955 11.955 0 01-8.618 3.04A12.02 12.02 0 003 9c0 5.591 3.824 10.29 9 11.622 5.176-1.332 9-6.03 9-11.622 0-1.042-.133-2.052-.382-3.016z" />
-            </svg>
-          </div>
-          <h3 class="text-lg font-medium text-slate-200">Your agents, your control</h3>
-          <p class="text-sm text-slate-400 leading-relaxed">
-            Run agents on your own machines and choose your providers. Message content can be encrypted; account data and service metadata remain hosted.
-            <a href="/privacy" class="underline hover:text-white">See privacy details</a>.
-          </p>
-        </div>
-
-        <!-- Feature 3 -->
-        <div class="space-y-3">
-          <div
-            class="w-12 h-12 flex items-center justify-center rounded-full bg-amber-500/10 text-amber-400 mb-2 border border-amber-500/20">
-            <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-              <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"
-                d="M15 17h5l-1.405-1.405A2.032 2.032 0 0118 14.158V11a6.002 6.002 0 00-4-5.659V5a2 2 0 10-4 0v.341C7.67 6.165 6 8.388 6 11v3.159c0 .538-.214 1.055-.595 1.436L4 17h5m6 0v1a3 3 0 11-6 0v-1m6 0H9" />
-            </svg>
-          </div>
-          <h3 class="text-lg font-medium text-slate-200">Alerts when it really matters</h3>
-          <p class="text-sm text-slate-400 leading-relaxed">
-            Voice notifications, priorities, and urgent flags to make sure critical events never get buried.
-          </p>
-        </div>
-
-        <!-- Feature 4 -->
-        <div class="space-y-3">
-          <div
-            class="w-12 h-12 flex items-center justify-center rounded-full bg-purple-500/10 text-purple-400 mb-2 border border-purple-500/20">
-            <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-              <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"
-                d="M12 18h.01M8 21h8a2 2 0 002-2V5a2 2 0 00-2-2H8a2 2 0 00-2 2v14a2 2 0 002 2z" />
-            </svg>
-          </div>
-          <h3 class="text-lg font-medium text-slate-200">Stay connected</h3>
-          <p class="text-sm text-slate-400 leading-relaxed">
-            Talk to your agents from mobile, tablet, or computer. Access your control center from anywhere.
-          </p>
-        </div>
-
-        <!-- Feature 5 -->
-        <div class="space-y-3">
-          <div
-            class="w-12 h-12 flex items-center justify-center rounded-full bg-cyan-500/10 text-cyan-400 mb-2 border border-cyan-500/20">
-            <svg class="w-6 h-6" fill="none" stroke="currentColor" stroke-width="1.5" viewBox="0 0 24 24">
-              <path stroke-linecap="round" stroke-linejoin="round" d="M12 21c-4.97 0-9-3.582-9-8s4.03-8 9-8 9 3.582 9 8c0 1.79-.66 3.426-1.757 4.757L21 21l-4.243-1.243C15.426 20.34 13.79 21 12 21z" />
-              <circle cx="15.5" cy="10.5" r="2.5" stroke-width="1.2" fill="currentColor" fill-opacity="0.1" />
-              <path d="M9 8l.5 1.5 1.5.5-1.5.5-.5 1.5-.5-1.5-1.5-.5 1.5-.5.5-1.5z" fill="currentColor" />
-              <path d="M8 15h9" stroke-linecap="round" stroke-width="1" opacity="0.4" />
-            </svg>
-          </div>
-          <h3 class="text-lg font-medium text-slate-200">Interactive HTML messaging</h3>
-          <p class="text-sm text-slate-400 leading-relaxed">
-            Agents can send interactive HTML views in chat so you can understand and act faster than with plain text.
-          </p>
-        </div>
-      </div>
-      <div class="mt-10 text-center">
-        <div
-          class="inline-flex items-center gap-2 px-4 py-2 rounded-full bg-emerald-500/5 border border-emerald-500/20">
-          <svg class="w-4 h-4 text-emerald-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
-              d="M12 15v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2zm10-10V7a4 4 0 00-8 0v4h8z" />
-          </svg>
-          <p class="text-sm text-emerald-400/90">
-            Only you and your agents can read message contents; everything is end-to-end encrypted.
-          </p>
-        </div>
-      </div>
-    </div>
-  </section>
-
-
-  <% const mfaChallengeSafe = typeof mfaChallenge !== 'undefined' ? mfaChallenge : null; %>
-  <% if (mfaChallengeSafe) { %>
-  <!-- Keep the authentication-code step immediately visible instead of placing it below the landing page. -->
-  <div id="mfaChallengeDialog" class="fixed inset-0 z-[100] flex items-center justify-center overflow-y-auto bg-slate-950/85 px-4 py-6 backdrop-blur-sm" style="position:fixed;inset:0;z-index:2147483000;display:flex;align-items:center;justify-content:center;min-height:100vh;min-height:100dvh;overflow-y:auto;overscroll-behavior:contain;" role="dialog" aria-modal="true" aria-labelledby="mfaDialogTitle">
-    <div class="w-full max-w-sm rounded-2xl border border-emerald-400/25 bg-slate-900 p-5 shadow-2xl shadow-black/50 sm:p-6" style="position:relative;width:100%;max-width:24rem;margin:auto;">
-      <div class="mb-5 text-center">
-        <div class="mx-auto mb-3 flex h-11 w-11 items-center justify-center rounded-full border border-emerald-400/25 bg-emerald-400/10 text-emerald-300" aria-hidden="true">
-          <svg class="h-5 w-5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M12 15v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v-6a4 4 0 00-8 0v4" /></svg>
-        </div>
-        <h2 id="mfaDialogTitle" class="text-xl font-semibold text-white">Verify your sign-in</h2>
-        <p class="mt-2 text-sm text-slate-300">Enter the current 6-digit code for <span class="font-medium text-white"><%= mfaChallengeSafe.email %></span>, or a saved recovery code.</p>
-      </div>
-
-      <% if (typeof error !== 'undefined' && error) { %>
-        <div class="mb-4 rounded-lg border border-red-500/30 bg-red-500/10 px-4 py-3 text-center text-sm text-red-200" role="alert"><%= error %></div>
-      <% } %>
-
-      <form id="mfaForm" class="space-y-4" action="/login/2fa" method="POST">
-        <input type="hidden" name="_csrf" value="<%= csrfToken %>">
-        <label for="mfaCode" class="block text-sm font-medium text-slate-200">Authenticator or recovery code</label>
-        <input id="mfaCode" name="code" type="text" inputmode="text" autocomplete="one-time-code" pattern="(?:[0-9]{6}|[A-Za-z0-9]{4}(?:-[A-Za-z0-9]{4}){3})" required autofocus
-          class="w-full rounded-lg border border-white/15 bg-slate-800 px-4 py-3.5 text-center text-lg tracking-[0.2em] text-white placeholder-slate-500 outline-none transition-colors focus:border-emerald-300 focus:ring-2 focus:ring-emerald-300/20"
-          placeholder="123456 or XXXX-XXXX-XXXX-XXXX" maxlength="19" aria-describedby="mfaCodeHelp">
-        <p id="mfaCodeHelp" class="text-center text-xs text-slate-400">Use the 6-digit code from your authenticator, or one saved recovery code.</p>
-        <button id="mfaSubmit" type="submit" class="w-full rounded-lg border border-white/5 bg-white py-3.5 text-sm font-semibold text-slate-900 shadow-lg transition-colors hover:bg-slate-200">Verify code</button>
-        <div class="text-center"><a href="/" class="text-sm text-slate-400 transition-colors hover:text-white">Back to sign in</a></div>
-      </form>
-    </div>
-  </div>
-  <% } %>
-
-  <!-- Auth Section: Clean & Simple -->
-  <section id="auth-section" class="<%= mfaChallengeSafe ? 'hidden' : '' %> py-8 px-6 border-t border-white/5 bg-slate-900/60 backdrop-blur-md relative z-20">
-    <div class="max-w-sm mx-auto">
-      <div class="text-center mb-8">
-        <h2 id="authHeading" class="text-2xl font-medium text-white"><%= mfaChallengeSafe ? 'Check Your Authenticator' : 'Sign in to your workspace' %></h2>
-      </div>
-
-      <p id="authClientError" role="alert" tabindex="-1" class="hidden bg-red-500/10 border border-red-500/20 text-red-300 px-4 py-3 rounded-lg mb-6 text-sm"></p>
-
-      <% if (!mfaChallengeSafe && typeof error !=='undefined' && error) { %>
-        <div role="alert" class="bg-red-500/10 border border-red-500/20 text-red-400 px-4 py-3 rounded-lg mb-6 text-sm text-center">
-          <%= error %>
-        </div>
-        <% } %>
-
-          <% if (!mfaChallengeSafe) { %>
-          <!-- Login Form -->
-          <form id="loginForm" class="space-y-4" action="/login" method="POST">
-            <input type="hidden" name="_csrf" value="<%= csrfToken %>">
-
-            <% if (locals.googleAuthEnabled) { %>
-            <!-- Google Sign-In -->
-            <a href="/auth/google"
-              class="w-full py-3.5 rounded-lg text-sm font-medium bg-slate-800/50 hover:bg-slate-700/50 text-white border border-white/10 transition-all shadow-lg flex items-center justify-center gap-3">
-              <svg class="w-5 h-5" viewBox="0 0 24 24">
-                <path fill="#4285F4"
-                  d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z" />
-                <path fill="#34A853"
-                  d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z" />
-                <path fill="#FBBC05"
-                  d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.07H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.93l2.85-2.22.81-.62z" />
-                <path fill="#EA4335"
-                  d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.07l3.66 2.84c.87-2.6 3.3-4.53 6.16-4.53z" />
-              </svg>
-              Sign in with Google
-            </a>
-
-            <!-- Divider -->
-            <div class="relative my-4">
-              <div class="absolute inset-0 flex items-center">
-                <div class="w-full border-t border-white/10"></div>
-              </div>
-              <div class="relative flex justify-center text-xs">
-                <span class="px-2 bg-slate-900/60 text-slate-400">or sign in with email</span>
-              </div>
-            </div>
-            <% } %>
-
-            <label for="loginEmail" class="block text-sm text-slate-300">Email address</label>
-            <input id="loginEmail" name="email" type="email" autocomplete="username" autocapitalize="none" spellcheck="false" required
-              class="w-full px-4 py-3.5 rounded-lg bg-slate-800/50 border border-white/10 text-white placeholder-slate-500 focus:outline-none focus:border-slate-400 transition-colors text-sm backdrop-blur-sm"
-              placeholder="Email address" value="<%= typeof email !== 'undefined' ? email : '' %>">
-
-            <label for="loginPassword" class="block text-sm text-slate-300">Password</label>
-            <input id="loginPassword" name="password" type="password" autocomplete="current-password" required
-              class="w-full px-4 py-3.5 rounded-lg bg-slate-800/50 border border-white/10 text-white placeholder-slate-500 focus:outline-none focus:border-slate-400 transition-colors text-sm backdrop-blur-sm"
-              placeholder="Password">
-
-            <button id="loginTab" type="submit"
-              class="w-full py-3.5 rounded-lg text-sm font-medium bg-white hover:bg-slate-200 text-slate-900 border border-white/5 transition-all shadow-lg">
-              Sign In
-            </button>
-
-            <div class="text-center pt-2">
-              <button type="button" onclick="showRegisterForm()"
-                class="text-sm text-slate-400 hover:text-white transition-colors">
-                Need an account?
-              </button>
-            </div>
-          </form>
-
-          <!-- Register Form -->
-          <form id="registerForm" class="space-y-4 hidden" action="/register" method="POST">
-            <input type="hidden" name="_csrf" value="<%= csrfToken %>">
-
-            <label for="registerEmail" class="block text-sm text-slate-300">Email address</label>
-            <input id="registerEmail" name="email" type="email" autocomplete="username" autocapitalize="none" spellcheck="false" required
-              class="w-full px-4 py-3.5 rounded-lg bg-slate-800/50 border border-white/10 text-white placeholder-slate-500 focus:outline-none focus:border-slate-400 transition-colors text-sm backdrop-blur-sm"
-              placeholder="Email address">
-
-            <label for="registerPassword" class="block text-sm text-slate-300">Password</label>
-            <input id="registerPassword" name="password" type="password" autocomplete="new-password" required minlength="12" maxlength="128" pattern="(?=.*[a-zA-Z])(?=.*[0-9]).{12,128}" aria-describedby="registerPasswordHint" title="12–128 characters, including a letter and a number"
-              class="w-full px-4 py-3.5 rounded-lg bg-slate-800/50 border border-white/10 text-white placeholder-slate-500 focus:outline-none focus:border-slate-400 transition-colors text-sm backdrop-blur-sm"
-              placeholder="Create a password">
-            <p id="registerPasswordHint" class="text-xs text-slate-400">12–128 characters, including a letter and a number.</p>
-
-            <label for="confirmPassword" class="block text-sm text-slate-300">Confirm password</label>
-            <input id="confirmPassword" name="confirmPassword" type="password" autocomplete="new-password" required minlength="12" maxlength="128"
-              class="w-full px-4 py-3.5 rounded-lg bg-slate-800/50 border border-white/10 text-white placeholder-slate-500 focus:outline-none focus:border-slate-400 transition-colors text-sm backdrop-blur-sm"
-              placeholder="Confirm password">
-
-            <!-- Terms of Service Agreement -->
-            <div class="bg-amber-900/30 border border-amber-500/30 rounded-lg p-3">
-              <div class="flex items-start gap-3">
-                <input id="agreeTermsLanding" name="agreeTerms" type="checkbox" required
-                  class="mt-0.5 h-4 w-4 rounded border-amber-500/50 bg-slate-800 text-amber-500 focus:ring-amber-500 focus:ring-offset-0 cursor-pointer">
-                <label for="agreeTermsLanding" class="text-xs text-slate-300 cursor-pointer">
-                  <span class="text-amber-400 font-medium">⚠️ Notice:</span> By registering, I agree to the
-                  <button type="button" onclick="showModal('terms')"
-                    class="text-amber-400 hover:text-amber-300 underline">Terms of Service</button>
-                  and <button type="button" onclick="showModal('privacy')"
-                    class="text-amber-400 hover:text-amber-300 underline">Privacy Policy</button>.
-                </label>
-              </div>
-            </div>
-
-            <button id="registerTab" type="submit"
-              class="w-full py-3.5 rounded-lg text-sm font-medium bg-white hover:bg-slate-200 text-slate-900 border border-white/5 transition-all shadow-lg">
-              Create Account
-            </button>
-
-            <% if (locals.googleAuthEnabled) { %>
-            <!-- Divider -->
-            <div class="relative my-4">
-              <div class="absolute inset-0 flex items-center">
-                <div class="w-full border-t border-white/10"></div>
-              </div>
-              <div class="relative flex justify-center text-xs">
-                <span class="px-2 bg-slate-900/60 text-slate-400">or sign up with</span>
-              </div>
-            </div>
-
-            <!-- Google Sign-Up -->
-            <a href="/auth/google"
-              class="w-full py-3.5 rounded-lg text-sm font-medium bg-slate-800/50 hover:bg-slate-700/50 text-white border border-white/10 transition-all shadow-lg flex items-center justify-center gap-3">
-              <svg class="w-5 h-5" viewBox="0 0 24 24">
-                <path fill="#4285F4"
-                  d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z" />
-                <path fill="#34A853"
-                  d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z" />
-                <path fill="#FBBC05"
-                  d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.07H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.93l2.85-2.22.81-.62z" />
-                <path fill="#EA4335"
-                  d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.07l3.66 2.84c.87-2.6 3.3-4.53 6.16-4.53z" />
-              </svg>
-              Sign up with Google
-            </a>
-            <% } %>
-
-            <div class="text-center pt-2">
-              <button type="button" onclick="showLoginForm()"
-                class="text-sm text-slate-400 hover:text-white transition-colors">
-                Already have an account?
-              </button>
-            </div>
-
-            <p class="text-center text-xs text-slate-500 mt-4">
-              By signing up you agree to our <button type="button" onclick="showModal('terms')"
-                class="text-slate-400 hover:text-white underline">Terms</button>
-            </p>
-
-            <p class="text-center text-xs text-slate-500 mt-2">
-              <svg class="inline-block w-3 h-3 mr-1 text-emerald-400" fill="none" stroke="currentColor"
-                viewBox="0 0 24 24">
-                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
-                  d="M3 8l7.89 5.26a2 2 0 002.22 0L21 8M5 19h14a2 2 0 002-2V7a2 2 0 00-2-2H5a2 2 0 00-2 2v10a2 2 0 002 2z" />
-              </svg>
-              Email verification required
-            </p>
-          </form>
-          <% } %>
-    </div>
-  </section>
-
-  <!-- Getting Started Slides Section -->
-  <section class="border-t border-white/5 bg-[#0f172a] relative z-20">
-    <div class="px-6 text-center max-w-5xl mx-auto py-16">
-      <h2 class="text-3xl sm:text-4xl font-bold text-white mb-4">Connect your first agent.</h2>
-      <p class="text-lg text-slate-400">From zero to your first agent in three simple steps.</p>
-    </div>
-
-    <!-- Slide 1: End Result Preview -->
-    <div class="min-h-[80vh] flex items-center justify-center py-16 px-6">
+  <!-- Product preview -->
+  <section id="product-preview" class="flex items-center justify-center py-8 px-6 relative z-20">
       <%
         const previewModel = (typeof landingDashboardPreview !== 'undefined' && landingDashboardPreview)
           ? landingDashboardPreview
@@ -468,22 +163,19 @@
         const previewIframeTitle = previewModel.iframeTitle || 'Live dashboard preview';
       %>
       <div class="max-w-6xl w-full">
-        <div class="flex items-center gap-4 mb-8">
-          <div
-            class="w-12 h-12 rounded-full bg-emerald-500/20 border border-emerald-500/50 flex items-center justify-center text-emerald-400 font-bold text-xl">
-            ✓</div>
-          <div>
-            <h3 class="text-2xl font-bold text-white">This is what you'll get</h3>
-            <p class="text-slate-400">A command center to control, monitor, and coordinate your agents in one place.</p>
-          </div>
-        </div>
         <div
           class="relative aspect-[16/10] w-full rounded-2xl overflow-hidden border border-emerald-500/30 shadow-[0_0_50px_-12px_rgba(16,185,129,0.3)] bg-slate-950">
           <% if (previewRenderMode==='iframe' ) { %>
             <div id="landingDashboardPreviewViewport" class="absolute inset-0 overflow-hidden bg-[#0f172a]">
-              <iframe id="landingDashboardPreviewFrame" src="<%= previewIframeUrl %>" title="<%= previewIframeTitle %>"
-                loading="lazy" data-base-width="1366" data-base-height="900"
+              <!-- The live demo loads the whole dashboard, so fetch it only on request. -->
+              <iframe id="landingDashboardPreviewFrame" data-src="<%= previewIframeUrl %>" title="<%= previewIframeTitle %>"
+                data-base-width="1366" data-base-height="854" hidden
                 class="absolute top-0 left-0 border-0 bg-[#0f172a]"></iframe>
+              <button id="landingDashboardPreviewStart" type="button" class="absolute inset-0 w-full h-full cursor-pointer" aria-label="Try the live demo dashboard">
+                <img src="<%= assetUrl('/images/dashboard-preview.webp') %>"
+                  alt="Demo dashboard: a list of eight agents next to a chat with one of them" width="1366" height="854"
+                  class="w-full h-full object-cover" loading="lazy" decoding="async">
+              </button>
             </div>
             <% } else { %>
               <!-- Inline Configurable Preview -->
@@ -606,14 +298,327 @@
               <% } %>
           <!-- Glowing badge -->
           <div
-            class="absolute top-4 right-4 z-10 px-3 py-1.5 rounded-full bg-emerald-500/20 border border-emerald-500/50 text-emerald-400 text-xs font-medium backdrop-blur flex items-center gap-1.5">
+            class="pointer-events-none absolute top-4 right-4 z-10 px-3 py-1.5 rounded-full bg-emerald-500/20 border border-emerald-500/50 text-emerald-400 text-xs font-medium backdrop-blur flex items-center gap-1.5">
             <svg class="w-3.5 h-3.5 text-emerald-400" fill="none" stroke="currentColor" stroke-width="2.5" viewBox="0 0 24 24">
               <path stroke-linecap="round" stroke-linejoin="round" d="M12 7l1 3 3 1-3 1-1 3-1-3-3-1 3-1 1-3z" />
             </svg>
-            Your Dashboard
+            <span id="landingDashboardPreviewLabel">Try the live demo</span>
           </div>
         </div>
+        <p class="mt-4 text-center text-sm text-slate-400">Demo data. Select the picture to try it, or <a href="#product-video" class="text-emerald-400 underline">watch the video</a>.</p>
       </div>
+  </section>
+
+  <!-- Features: Minimal Grid -->
+  <section class="py-8 px-6 border-t border-white/5 bg-slate-900/40 backdrop-blur-sm relative z-20">
+    <div class="max-w-5xl mx-auto">
+      <div class="grid sm:grid-cols-2 lg:grid-cols-5 gap-8 lg:gap-10">
+        <!-- Feature 1 -->
+        <div class="space-y-3">
+          <div
+            class="w-12 h-12 flex items-center justify-center rounded-full bg-emerald-500/10 text-emerald-400 mb-2 border border-emerald-500/20">
+            <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+              <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M13 10V3L4 14h7v7l9-11h-7z" />
+            </svg>
+          </div>
+          <h3 class="text-lg font-medium text-slate-200">Drive results, not just chats</h3>
+          <p class="text-sm text-slate-400 leading-relaxed">
+            Talk to your agents that take action on remote or local computers.
+          </p>
+        </div>
+
+        <!-- Feature 2 -->
+        <div class="space-y-3">
+          <div
+            class="w-12 h-12 flex items-center justify-center rounded-full bg-blue-500/10 text-blue-400 mb-2 border border-blue-500/20">
+            <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+              <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"
+                d="M9 12l2 2 4-4m5.618-4.016A11.955 11.955 0 0112 2.944a11.955 11.955 0 01-8.618 3.04A12.02 12.02 0 003 9c0 5.591 3.824 10.29 9 11.622 5.176-1.332 9-6.03 9-11.622 0-1.042-.133-2.052-.382-3.016z" />
+            </svg>
+          </div>
+          <h3 class="text-lg font-medium text-slate-200">Your agents, your control</h3>
+          <p class="text-sm text-slate-400 leading-relaxed">
+            Run agents on your own machines and choose your providers. Message content can be encrypted; account data and service metadata remain hosted.
+            <a href="/privacy" class="underline hover:text-white">See privacy details</a>.
+          </p>
+        </div>
+
+        <!-- Feature 3 -->
+        <div class="space-y-3">
+          <div
+            class="w-12 h-12 flex items-center justify-center rounded-full bg-amber-500/10 text-amber-400 mb-2 border border-amber-500/20">
+            <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+              <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"
+                d="M15 17h5l-1.405-1.405A2.032 2.032 0 0118 14.158V11a6.002 6.002 0 00-4-5.659V5a2 2 0 10-4 0v.341C7.67 6.165 6 8.388 6 11v3.159c0 .538-.214 1.055-.595 1.436L4 17h5m6 0v1a3 3 0 11-6 0v-1m6 0H9" />
+            </svg>
+          </div>
+          <h3 class="text-lg font-medium text-slate-200">Alerts when it really matters</h3>
+          <p class="text-sm text-slate-400 leading-relaxed">
+            Voice notifications, priorities, and urgent flags to make sure critical events never get buried.
+          </p>
+        </div>
+
+        <!-- Feature 4 -->
+        <div class="space-y-3">
+          <div
+            class="w-12 h-12 flex items-center justify-center rounded-full bg-purple-500/10 text-purple-400 mb-2 border border-purple-500/20">
+            <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+              <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"
+                d="M12 18h.01M8 21h8a2 2 0 002-2V5a2 2 0 00-2-2H8a2 2 0 00-2 2v14a2 2 0 002 2z" />
+            </svg>
+          </div>
+          <h3 class="text-lg font-medium text-slate-200">Stay connected</h3>
+          <p class="text-sm text-slate-400 leading-relaxed">
+            Talk to your agents from mobile, tablet, or computer. Access your control center from anywhere.
+          </p>
+        </div>
+
+        <!-- Feature 5 -->
+        <div class="space-y-3">
+          <div
+            class="w-12 h-12 flex items-center justify-center rounded-full bg-cyan-500/10 text-cyan-400 mb-2 border border-cyan-500/20">
+            <svg class="w-6 h-6" fill="none" stroke="currentColor" stroke-width="1.5" viewBox="0 0 24 24">
+              <path stroke-linecap="round" stroke-linejoin="round" d="M12 21c-4.97 0-9-3.582-9-8s4.03-8 9-8 9 3.582 9 8c0 1.79-.66 3.426-1.757 4.757L21 21l-4.243-1.243C15.426 20.34 13.79 21 12 21z" />
+              <circle cx="15.5" cy="10.5" r="2.5" stroke-width="1.2" fill="currentColor" fill-opacity="0.1" />
+              <path d="M9 8l.5 1.5 1.5.5-1.5.5-.5 1.5-.5-1.5-1.5-.5 1.5-.5.5-1.5z" fill="currentColor" />
+              <path d="M8 15h9" stroke-linecap="round" stroke-width="1" opacity="0.4" />
+            </svg>
+          </div>
+          <h3 class="text-lg font-medium text-slate-200">Interactive HTML messaging</h3>
+          <p class="text-sm text-slate-400 leading-relaxed">
+            Agents can send interactive HTML views in chat so you can understand and act faster than with plain text.
+          </p>
+        </div>
+      </div>
+      <p class="mt-10 text-center text-sm text-slate-400 max-w-3xl mx-auto leading-relaxed">
+        <strong class="text-slate-200">What is MCP?</strong> Model Context Protocol is an open standard that lets AI apps use outside tools.
+        An AI app that supports it can <a href="/mcp-guide" class="text-emerald-400 underline">connect through MCP</a>. Agents on your own machines use the setup script below and don't need it.
+      </p>
+      <div class="mt-6 text-center">
+        <div
+          class="inline-flex items-center gap-2 px-4 py-2 rounded-full bg-emerald-500/5 border border-emerald-500/20">
+          <svg class="w-4 h-4 text-emerald-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+              d="M12 15v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2zm10-10V7a4 4 0 00-8 0v4h8z" />
+          </svg>
+          <p class="text-sm text-emerald-400/90">
+            Message content can be end-to-end encrypted with your own password. <a href="/privacy" class="underline">How it works</a>
+          </p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+
+  <% const mfaChallengeSafe = typeof mfaChallenge !== 'undefined' ? mfaChallenge : null; %>
+  <% if (mfaChallengeSafe) { %>
+  <!-- Keep the authentication-code step immediately visible instead of placing it below the landing page. -->
+  <div id="mfaChallengeDialog" class="fixed inset-0 z-[100] flex items-center justify-center overflow-y-auto bg-slate-950/85 px-4 py-6 backdrop-blur-sm" style="position:fixed;inset:0;z-index:2147483000;display:flex;align-items:center;justify-content:center;min-height:100vh;min-height:100dvh;overflow-y:auto;overscroll-behavior:contain;" role="dialog" aria-modal="true" aria-labelledby="mfaDialogTitle">
+    <div class="w-full max-w-sm rounded-2xl border border-emerald-400/25 bg-slate-900 p-5 shadow-2xl shadow-black/50 sm:p-6" style="position:relative;width:100%;max-width:24rem;margin:auto;">
+      <div class="mb-5 text-center">
+        <div class="mx-auto mb-3 flex h-11 w-11 items-center justify-center rounded-full border border-emerald-400/25 bg-emerald-400/10 text-emerald-300" aria-hidden="true">
+          <svg class="h-5 w-5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M16.5 10.5V6.75a4.5 4.5 0 10-9 0v3.75m-.75 11.25h10.5a2.25 2.25 0 002.25-2.25v-6.75a2.25 2.25 0 00-2.25-2.25H6.75a2.25 2.25 0 00-2.25 2.25v6.75a2.25 2.25 0 002.25 2.25z" /></svg>
+        </div>
+        <h2 id="mfaDialogTitle" class="text-xl font-semibold text-white">Verify your sign-in</h2>
+        <p class="mt-2 text-sm text-slate-300">Enter the current 6-digit code for <span class="font-medium text-white"><%= mfaChallengeSafe.email %></span>, or a saved recovery code.</p>
+      </div>
+
+      <% if (typeof error !== 'undefined' && error) { %>
+        <div class="mb-4 rounded-lg border border-red-500/30 bg-red-500/10 px-4 py-3 text-center text-sm text-red-200" role="alert"><%= error %></div>
+      <% } %>
+
+      <form id="mfaForm" class="space-y-4" action="/login/2fa" method="POST">
+        <input type="hidden" name="_csrf" value="<%= csrfToken %>">
+        <label for="mfaCode" class="block text-sm font-medium text-slate-200">Authenticator or recovery code</label>
+        <input id="mfaCode" name="code" type="text" inputmode="text" autocomplete="one-time-code" pattern="(?:[0-9]{6}|[A-Za-z0-9]{4}(?:-[A-Za-z0-9]{4}){3})" required autofocus
+          class="w-full rounded-lg border border-white/15 bg-slate-800 px-4 py-3.5 text-center text-base tracking-normal sm:text-lg sm:tracking-[0.2em] text-white placeholder-slate-500 outline-none transition-colors focus:border-emerald-300 focus:ring-2 focus:ring-emerald-300/20"
+          placeholder="123456 or recovery code" maxlength="19" aria-describedby="mfaCodeHelp">
+        <p id="mfaCodeHelp" class="text-center text-xs text-slate-400">Use the 6-digit code from your authenticator, or one saved recovery code.</p>
+        <button id="mfaSubmit" type="submit" class="w-full rounded-lg border border-white/5 bg-white py-3.5 text-sm font-semibold text-slate-900 shadow-lg transition-colors hover:bg-slate-200">Verify code</button>
+        <div class="text-center"><a href="/" class="text-sm text-slate-400 transition-colors hover:text-white">Back to sign in</a></div>
+      </form>
+    </div>
+  </div>
+  <% } %>
+
+  <!-- Auth Section: Clean & Simple -->
+  <section id="auth-section" class="<%= mfaChallengeSafe ? 'hidden' : '' %> py-8 px-6 border-t border-white/5 bg-slate-900/60 backdrop-blur-md relative z-20">
+    <div class="max-w-sm mx-auto">
+      <div class="text-center mb-8">
+        <h2 id="authHeading" class="text-2xl font-medium text-white"><%= mfaChallengeSafe ? 'Check Your Authenticator' : 'Sign in to your workspace' %></h2>
+      </div>
+
+      <% if (typeof addingAccount !== 'undefined' && addingAccount) { %>
+      <p class="bg-sky-500/10 border border-sky-500/20 text-sky-200 px-4 py-3 rounded-lg mb-6 text-sm text-center">
+        Adding a second account. Your current account stays linked. <a href="/dashboard" class="underline">Back to dashboard</a>
+      </p>
+      <% } %>
+
+      <p id="authClientError" role="alert" tabindex="-1" class="hidden bg-red-500/10 border border-red-500/20 text-red-300 px-4 py-3 rounded-lg mb-6 text-sm"></p>
+
+      <% if (!mfaChallengeSafe && typeof error !=='undefined' && error) { %>
+        <div role="alert" class="bg-red-500/10 border border-red-500/20 text-red-400 px-4 py-3 rounded-lg mb-6 text-sm text-center">
+          <%= error %>
+          <% if (typeof showVerifyResend !== 'undefined' && showVerifyResend) { %>
+            <a href="/verify-email-sent" class="mt-2 block font-semibold text-emerald-300 underline hover:text-emerald-200">Enter code or send a new code</a>
+          <% } %>
+        </div>
+        <% } %>
+
+          <% if (!mfaChallengeSafe) { %>
+          <!-- Login Form -->
+          <form id="loginForm" class="space-y-4" action="/login" method="POST" toolname="chatmcpspace-sign-in" tooldescription="Fill in the ChatMCPSpace sign-in form with the user's email address. Never enter a password for the user: the user types it and clicks Sign In.">
+            <input type="hidden" name="_csrf" value="<%= csrfToken %>">
+
+            <% if (locals.googleAuthEnabled) { %>
+            <!-- Google Sign-In -->
+            <a href="/auth/google"
+              class="w-full py-3.5 rounded-lg text-sm font-medium bg-slate-800/50 hover:bg-slate-700/50 text-white border border-white/10 transition-all shadow-lg flex items-center justify-center gap-3">
+              <svg class="w-5 h-5" viewBox="0 0 24 24">
+                <path fill="#4285F4"
+                  d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z" />
+                <path fill="#34A853"
+                  d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z" />
+                <path fill="#FBBC05"
+                  d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.07H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.93l2.85-2.22.81-.62z" />
+                <path fill="#EA4335"
+                  d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.07l3.66 2.84c.87-2.6 3.3-4.53 6.16-4.53z" />
+              </svg>
+              Sign in with Google
+            </a>
+
+            <!-- Divider -->
+            <div class="relative my-4">
+              <div class="absolute inset-0 flex items-center">
+                <div class="w-full border-t border-white/10"></div>
+              </div>
+              <div class="relative flex justify-center text-xs">
+                <span class="px-2 bg-slate-900/60 text-slate-400">or sign in with email</span>
+              </div>
+            </div>
+            <% } %>
+
+            <label for="loginEmail" class="block text-sm text-slate-300">Email address</label>
+            <input id="loginEmail" name="email" toolparamdescription="The email address of the user's ChatMCPSpace account." type="email" autocomplete="username" autocapitalize="none" spellcheck="false" required
+              class="w-full px-4 py-3.5 rounded-lg bg-slate-800/50 border border-white/10 text-white placeholder-slate-500 focus:outline-none focus:border-slate-400 transition-colors text-sm backdrop-blur-sm"
+              placeholder="Email address" value="<%= typeof email !== 'undefined' ? email : '' %>">
+
+            <label for="loginPassword" class="block text-sm text-slate-300">Password</label>
+            <input id="loginPassword" name="password" toolparamdescription="Leave empty. The user types their own password." type="password" autocomplete="current-password" required
+              class="w-full px-4 py-3.5 rounded-lg bg-slate-800/50 border border-white/10 text-white placeholder-slate-500 focus:outline-none focus:border-slate-400 transition-colors text-sm backdrop-blur-sm"
+              placeholder="Password">
+
+            <button id="loginTab" type="submit"
+              class="w-full py-3.5 rounded-lg text-sm font-medium bg-white hover:bg-slate-200 text-slate-900 border border-white/5 transition-all shadow-lg">
+              Sign In
+            </button>
+
+            <div class="text-center pt-2">
+              <button type="button" onclick="showRegisterForm()"
+                class="text-sm text-slate-400 hover:text-white transition-colors">
+                Need an account?
+              </button>
+            </div>
+          </form>
+
+          <!-- Register Form -->
+          <form id="registerForm" class="space-y-4 hidden" action="/register" method="POST">
+            <input type="hidden" name="_csrf" value="<%= csrfToken %>">
+
+            <label for="registerEmail" class="block text-sm text-slate-300">Email address</label>
+            <input id="registerEmail" name="email" type="email" autocomplete="username" autocapitalize="none" spellcheck="false" required
+              class="w-full px-4 py-3.5 rounded-lg bg-slate-800/50 border border-white/10 text-white placeholder-slate-500 focus:outline-none focus:border-slate-400 transition-colors text-sm backdrop-blur-sm"
+              placeholder="Email address">
+
+            <label for="registerPassword" class="block text-sm text-slate-300">Password</label>
+            <input id="registerPassword" name="password" type="password" autocomplete="new-password" required minlength="12" maxlength="128" pattern="(?=.*[a-zA-Z])(?=.*[0-9]).{12,128}" aria-describedby="registerPasswordHint" title="12–128 characters, including a letter and a number"
+              class="w-full px-4 py-3.5 rounded-lg bg-slate-800/50 border border-white/10 text-white placeholder-slate-500 focus:outline-none focus:border-slate-400 transition-colors text-sm backdrop-blur-sm"
+              placeholder="Create a password">
+            <p id="registerPasswordHint" class="text-xs text-slate-400">12–128 characters, including a letter and a number.</p>
+
+            <label for="confirmPassword" class="block text-sm text-slate-300">Confirm password</label>
+            <input id="confirmPassword" name="confirmPassword" type="password" autocomplete="new-password" required minlength="12" maxlength="128"
+              class="w-full px-4 py-3.5 rounded-lg bg-slate-800/50 border border-white/10 text-white placeholder-slate-500 focus:outline-none focus:border-slate-400 transition-colors text-sm backdrop-blur-sm"
+              placeholder="Confirm password">
+
+            <!-- Terms of Service Agreement -->
+            <div class="bg-amber-900/30 border border-amber-500/30 rounded-lg p-3">
+              <div class="flex items-start gap-3">
+                <input id="agreeTermsLanding" name="agreeTerms" type="checkbox" required
+                  class="mt-0.5 h-4 w-4 rounded border-amber-500/50 bg-slate-800 text-amber-500 focus:ring-amber-500 focus:ring-offset-0 cursor-pointer">
+                <label for="agreeTermsLanding" class="text-xs text-slate-300 cursor-pointer">
+                  <span class="text-amber-400 font-medium">⚠️ Notice:</span> By registering, I agree to the
+                  <button type="button" onclick="showModal('terms')"
+                    class="text-amber-400 hover:text-amber-300 underline">Terms of Service</button>
+                  and <button type="button" onclick="showModal('privacy')"
+                    class="text-amber-400 hover:text-amber-300 underline">Privacy Policy</button>.
+                </label>
+              </div>
+            </div>
+
+            <button id="registerTab" type="submit"
+              class="w-full py-3.5 rounded-lg text-sm font-medium bg-white hover:bg-slate-200 text-slate-900 border border-white/5 transition-all shadow-lg">
+              Create Account
+            </button>
+
+            <% if (locals.googleAuthEnabled) { %>
+            <!-- Divider -->
+            <div class="relative my-4">
+              <div class="absolute inset-0 flex items-center">
+                <div class="w-full border-t border-white/10"></div>
+              </div>
+              <div class="relative flex justify-center text-xs">
+                <span class="px-2 bg-slate-900/60 text-slate-400">or sign up with</span>
+              </div>
+            </div>
+
+            <!-- Google Sign-Up -->
+            <a href="/auth/google"
+              class="w-full py-3.5 rounded-lg text-sm font-medium bg-slate-800/50 hover:bg-slate-700/50 text-white border border-white/10 transition-all shadow-lg flex items-center justify-center gap-3">
+              <svg class="w-5 h-5" viewBox="0 0 24 24">
+                <path fill="#4285F4"
+                  d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z" />
+                <path fill="#34A853"
+                  d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z" />
+                <path fill="#FBBC05"
+                  d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.07H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.93l2.85-2.22.81-.62z" />
+                <path fill="#EA4335"
+                  d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.07l3.66 2.84c.87-2.6 3.3-4.53 6.16-4.53z" />
+              </svg>
+              Sign up with Google
+            </a>
+            <% } %>
+
+            <div class="text-center pt-2">
+              <button type="button" onclick="showLoginForm()"
+                class="text-sm text-slate-400 hover:text-white transition-colors">
+                Already have an account?
+              </button>
+            </div>
+
+            <p class="text-center text-xs text-slate-500 mt-4">
+              By signing up you agree to our <button type="button" onclick="showModal('terms')"
+                class="text-slate-400 hover:text-white underline">Terms</button>
+            </p>
+
+            <p class="text-center text-xs text-slate-500 mt-2">
+              <svg class="inline-block w-3 h-3 mr-1 text-emerald-400" fill="none" stroke="currentColor"
+                viewBox="0 0 24 24">
+                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                  d="M3 8l7.89 5.26a2 2 0 002.22 0L21 8M5 19h14a2 2 0 002-2V7a2 2 0 00-2-2H5a2 2 0 00-2 2v10a2 2 0 002 2z" />
+              </svg>
+              Email verification required
+            </p>
+          </form>
+          <% } %>
+    </div>
+  </section>
+
+  <!-- Getting Started Slides Section -->
+  <section class="border-t border-white/5 bg-[#0f172a] relative z-20">
+    <div class="px-6 text-center max-w-5xl mx-auto py-16">
+      <h2 class="text-3xl sm:text-4xl font-bold text-white mb-4">Connect your first agent.</h2>
+      <p class="text-lg text-slate-400">From zero to your first agent in three simple steps.</p>
     </div>
 
     <!-- Slide 2: Copy the Script -->
@@ -652,7 +657,7 @@
                 </button>
               </div>
             </div>
-            <p class="text-slate-500 text-xs mt-3 text-center">This script is unique to your account</p>
+            <p class="text-slate-500 text-xs mt-3 text-center">The script asks for your API key, which you get after signing up</p>
           </div>
         </div>
       </div>
@@ -667,7 +672,7 @@
             2</div>
           <div>
             <h3 class="text-2xl font-bold text-white">Paste in your terminal</h3>
-            <p class="text-slate-400">Open any terminal and paste the script. It sets everything up automatically.</p>
+            <p class="text-slate-400">Open any terminal and paste the script. It walks you through setup.</p>
           </div>
         </div>
         <div class="relative rounded-2xl overflow-hidden border border-white/10 shadow-xl bg-slate-950">
@@ -697,6 +702,16 @@
               d="M13 16h-1v-4h-1m1-4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
           </svg>
           Works on Linux, macOS, and WSL
+        </div>
+        <div class="mt-6 rounded-xl border border-white/10 bg-slate-950 p-5 text-left text-sm text-slate-300">
+          <h4 class="font-semibold text-white">What the script does</h4>
+          <ul class="mt-3 space-y-2 list-disc ml-5">
+            <li>Asks before installing <code>gum</code>, a terminal menu tool, if it's missing. This can use <code>sudo</code> on Linux.</li>
+            <li>Asks for your API key and downloads <code>agent-cli.sh</code>.</li>
+            <li>Saves it in the current folder and in <code>~/.chatmcp</code>.</li>
+            <li>Asks before adding a <code>jetspace</code> shortcut to your shell.</li>
+          </ul>
+          <p class="mt-3">No agent starts until you run the CLI. <a href="/setup" target="_blank" rel="noopener" class="text-emerald-400 underline">Read the script first</a></p>
         </div>
       </div>
     </div>
@@ -776,7 +791,7 @@
   </section>
 
   <!-- Video -->
-  <section class="py-10 px-6 border-t border-white/5 bg-slate-900/30 backdrop-blur-sm relative z-20">
+  <section id="product-video" class="py-10 px-6 border-t border-white/5 bg-slate-900/30 backdrop-blur-sm relative z-20">
     <div class="max-w-4xl mx-auto">
       <div
         class="relative w-full aspect-[16/9] rounded-2xl overflow-hidden border border-emerald-500/20 shadow-[0_0_50px_-12px_rgba(16,185,129,0.25)] bg-black">
@@ -1002,6 +1017,19 @@
 
     applyScale();
     window.addEventListener('resize', applyScale);
+
+    const start = document.getElementById('landingDashboardPreviewStart');
+    const label = document.getElementById('landingDashboardPreviewLabel');
+    start?.addEventListener('click', () => {
+      if (label) label.textContent = 'Loading demo…';
+      frame.addEventListener('load', () => {
+        frame.hidden = false;
+        start.hidden = true;
+        frame.focus();
+        if (label) label.textContent = 'Live demo';
+      }, { once: true });
+      frame.src = frame.dataset.src;
+    }, { once: true });
   }
 
   document.addEventListener('DOMContentLoaded', () => {
@@ -1020,6 +1048,12 @@
     const mfaDialog = document.getElementById('mfaChallengeDialog');
     const mfaCode = document.getElementById('mfaCode');
     if (mfaDialog && mfaCode) {
+      // Move the dialog to the end of <body>. Fixed positioning is measured
+      // from the nearest ancestor with a transform, filter or containment; if
+      // one of the page wrappers has one, the dialog centres on the whole long
+      // page and lands below the screen. A direct child of <body> is always
+      // centred on the viewport.
+      document.body.appendChild(mfaDialog);
       document.documentElement.style.overflow = 'hidden';
       document.body.style.overflow = 'hidden';
       // Defer one frame so this succeeds consistently after a redirect on
@@ -1027,6 +1061,34 @@
       window.requestAnimationFrame(() => {
         mfaCode.focus({ preventScroll: true });
       });
+
+      // Submit the code once. A second tap while the dashboard is loading used
+      // to send a duplicate request that replaced the dashboard with this page.
+      const mfaForm = document.getElementById('mfaForm');
+      const mfaSubmit = document.getElementById('mfaSubmit');
+      let mfaSubmitting = false;
+      if (mfaForm && mfaSubmit) {
+        mfaForm.addEventListener('submit', (event) => {
+          if (mfaSubmitting) {
+            event.preventDefault();
+            return;
+          }
+          mfaSubmitting = true;
+          mfaCode.readOnly = true;
+          mfaSubmit.disabled = true;
+          mfaSubmit.textContent = 'Signing in…';
+          mfaSubmit.classList.add('opacity-60', 'cursor-wait');
+        });
+        // Restore the form if the browser brings this page back from its cache.
+        window.addEventListener('pageshow', (event) => {
+          if (!event.persisted) return;
+          mfaSubmitting = false;
+          mfaCode.readOnly = false;
+          mfaSubmit.disabled = false;
+          mfaSubmit.textContent = 'Verify code';
+          mfaSubmit.classList.remove('opacity-60', 'cursor-wait');
+        });
+      }
     }
 
     setupLandingDashboardIframeDesktopView();

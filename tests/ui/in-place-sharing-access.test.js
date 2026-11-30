@@ -10,6 +10,8 @@ function mount({ keys = [{ key_version: 2, wrapped_key: 'existing-key' }], pages
   window.getStoredEncryptionKey = jest.fn().mockResolvedValue('owner-local-key');
   window.SharedCrypto = {
     privateKey: jest.fn().mockResolvedValue('owner-private-key'),
+    // No browser-only identity key saved in this browser.
+    deviceKey: jest.fn().mockResolvedValue(null),
     unwrap: jest.fn(async wrapped => wrapped), wrap: jest.fn(async key => key),
     newKey: jest.fn().mockResolvedValue('locally-generated-key'),
     encrypt: jest.fn(async (key, value) => ({ key, value }))
@@ -64,7 +66,7 @@ test('a locked owner gets an actionable notice and a local unlock activates the 
   expect(locked.status).toBe('rejected');
   expect(locked.reason.code).toBe('ENCRYPTION_LOCKED');
   expect(document.getElementById('sharingAccessNotice').hidden).toBe(false);
-  expect(document.getElementById('sharingAccessNoticeText').textContent).toContain('Unlock your account encryption locally');
+  expect(document.getElementById('sharingAccessNoticeText').textContent).toContain('Sharing needs your agent encryption password in this browser');
   document.getElementById('sharingAccessUnlock').click();
   expect(unlockEncryption).toHaveBeenCalledTimes(1);
   expect(fixture.isPending()).toBe(true);
@@ -85,8 +87,178 @@ test('healthy rooms require no owner unlock, while wrong local passwords show a 
   mount();
   window.SharedCrypto.privateKey.mockRejectedValue(new Error('OperationError'));
   const [result] = await window.InPlaceChat.maintainOwnedAccess([owner('room')]);
-  expect(result.reason.message).toContain('account encryption password used to set up sharing');
-  expect(document.getElementById('sharingAccessUnlock').hidden).toBe(false);
+  // The password is already unlocked, so asking for it again cannot help.
+  expect(result.reason.code).toBe('SHARED_IDENTITY_ELSEWHERE');
+  expect(result.reason.message).toContain('still locked to the browser where sharing was first set up');
+  expect(result.reason.message).toContain('works in any browser');
+  expect(result.reason.message).toContain('Recover shared encryption access');
+  expect(document.getElementById('sharingAccessUnlock').hidden).toBe(true);
+});
+
+test('the recovery phrase in a dashboard error becomes a button that recovers on the dashboard', async () => {
+  mount();
+  window.SharedCrypto.privateKey.mockRejectedValue(new Error('OperationError'));
+  await window.InPlaceChat.maintainOwnedAccess([owner('room')]);
+  await new Promise(resolve => setTimeout(resolve, 0));
+  const notice = document.getElementById('sharingAccessNoticeText');
+  const button = notice.querySelector('button[data-sharing-recover]');
+  // /shared redirects to the dashboard in production, so no link may point there.
+  expect(notice.querySelector('a')).toBeNull();
+  expect(button.type).toBe('button');
+  expect(button.textContent).toBe('Recover shared encryption access');
+  expect(notice.textContent).toContain('still locked to the browser where sharing was first set up');
+  expect(notice.textContent).not.toContain('Shared chats page');
+  // Toasts and other late errors get the button too; markup in messages is never parsed.
+  const toast = document.createElement('div');
+  toast.textContent = '<b>x</b> Use Recover shared encryption access now.';
+  document.body.appendChild(toast);
+  await new Promise(resolve => setTimeout(resolve, 0));
+  expect(toast.querySelector('button[data-sharing-recover]')).not.toBeNull();
+  expect(toast.querySelector('b')).toBeNull();
+  expect(toast.textContent).toBe('<b>x</b> Use Recover shared encryption access now.');
+});
+
+function mountRecovery({ confirmed = true, locked = false } = {}) {
+  mount();
+  window.SharedCrypto.identity = jest.fn().mockResolvedValue({ publicKey: { kty: 'RSA', n: 'new' }, privateKey: 'sealed-new' });
+  window.SharedCrypto.privateKey = jest.fn().mockResolvedValue('new-private-key');
+  window.confirm = jest.fn(() => confirmed);
+  if (locked) window.getStoredEncryptionKey.mockResolvedValue(null);
+  const base = window.fetch;
+  const recovered = [];
+  window.fetch = jest.fn(async (url, options = {}) => {
+    if (url === '/api/user/shared') return response({ rooms: [
+      { id: 'solo-room', status: 'active', role: 'owner', agent_name: 'HC-test' },
+      { id: 'team-room', status: 'active', role: 'participant', agent_name: 'Team agent' },
+      { id: 'old-room', status: 'recovering', role: 'owner', agent_name: 'Old' }] });
+    if (url === '/api/user/shared/solo-room') return response({ room: {}, members: [{ user_id: 'owner', role: 'owner', status: 'active' }, { user_id: 'guest', role: 'participant', status: 'active' }] });
+    if (url === '/api/user/shared/team-room') return response({ room: {}, members: [{ user_id: 'boss', role: 'owner', status: 'active' }, { user_id: 'owner', role: 'participant', status: 'active' }] });
+    if (url === '/api/user/shared/identity/recover') { recovered.push(JSON.parse(options.body)); return response({ ok: true }); }
+    return base(url, options);
+  });
+  return { recovered };
+}
+
+test('dashboard recovery warns which chats lock, then makes a password-sealed key', async () => {
+  const { recovered } = mountRecovery();
+  const result = await window.InPlaceChat.recoverSharedIdentity();
+  expect(result.error).toBeUndefined();
+  const warning = window.confirm.mock.calls[0][0];
+  expect(warning).toContain('these 2 shared chats');
+  expect(warning).toContain('HC-test (no other manager: stays locked)');
+  expect(warning).toMatch(/Team agent(?! \(no other manager)/);
+  expect(warning).not.toContain('Old');
+  // The new key is sealed with the account password key, never a browser-only key.
+  expect(window.SharedCrypto.identity).toHaveBeenCalledWith('owner-local-key', 'user:owner');
+  expect(recovered).toEqual([{ publicKey: { kty: 'RSA', n: 'new' }, privateKey: 'sealed-new', confirm: true }]);
+  expect(recovered[0]).not.toHaveProperty('accountKey');
+  const notice = document.getElementById('sharingAccessNotice');
+  expect(notice.hidden).toBe(false);
+  expect(document.getElementById('sharingAccessNoticeText').textContent).toContain('Press Try again or Share');
+  expect(document.getElementById('sharingAccessNoticeText').textContent).toContain('One older shared chat stays locked');
+});
+
+test('recovery started inside the Share dialog shows its outcome there, and it survives the list refresh', async () => {
+  // A fresh body detaches the phrase observers of scripts mounted by earlier tests.
+  document.documentElement.replaceChild(document.createElement('body'), document.body);
+  mountRecovery();
+  const dialog = document.createElement('div');
+  dialog.id = 'shareExistingChatDialog';
+  dialog.innerHTML = '<p id="shareExistingChatStatus" class="text-sm text-slate-300"></p>';
+  document.body.appendChild(dialog);
+  const status = document.getElementById('shareExistingChatStatus');
+  status.textContent = 'Your sharing key is still locked. Use Recover shared encryption access now.';
+  await new Promise(resolve => setTimeout(resolve, 0));
+  const button = status.querySelector('button[data-sharing-recover]');
+  button.click();
+  // Let recovery, the list refresh and background key upkeep all finish.
+  for (let i = 0; i < 40; i++) await new Promise(resolve => setTimeout(resolve, 0));
+  expect(window.fetch.mock.calls.some(([url]) => url === '/api/user/shared/identity/recover')).toBe(true);
+  expect(status.textContent).toContain('Done. Your new sharing key works in any browser');
+  expect(status.textContent).not.toContain('still locked');
+  expect(status.querySelector('button')).toBeNull();
+});
+
+test('a recovery outcome in the bottom notice is not hidden by healthy key upkeep', async () => {
+  mountRecovery();
+  await window.InPlaceChat.recoverSharedIdentity();
+  for (let i = 0; i < 40; i++) await new Promise(resolve => setTimeout(resolve, 0));
+  await window.InPlaceChat.maintainOwnedAccess([]);
+  expect(document.getElementById('sharingAccessNotice').hidden).toBe(false);
+  expect(document.getElementById('sharingAccessNoticeText').textContent).toContain('Done.');
+});
+
+test('dashboard recovery changes nothing when the warning is cancelled or the password is skipped', async () => {
+  const cancelled = mountRecovery({ confirmed: false });
+  expect(await window.InPlaceChat.recoverSharedIdentity()).toEqual({ cancelled: true });
+  expect(cancelled.recovered).toEqual([]);
+  const skipped = mountRecovery({ locked: true });
+  window.DashboardHelpers = { unlockEncryption: jest.fn(() => window.dispatchEvent(new Event('encryption:unlock-cancelled'))) };
+  const result = await window.InPlaceChat.recoverSharedIdentity();
+  expect(result.error.code).toBe('ENCRYPTION_LOCKED');
+  expect(window.confirm).not.toHaveBeenCalled();
+  expect(skipped.recovered).toEqual([]);
+  expect(document.getElementById('sharingAccessNoticeText').textContent).toContain('Nothing was changed');
+  delete window.DashboardHelpers;
+});
+
+test('a chat paused by recovery does not raise an access notice on every load', async () => {
+  mount();
+  const base = window.fetch;
+  window.fetch = jest.fn(async (url, options = {}) => {
+    if (url === '/api/user/shared/paused') return response({ error: { message: 'Shared conversation not found' } }, 404);
+    if (url === '/api/user/shared') return response({ rooms: [{ id: 'paused', status: 'recovering' }] });
+    return base(url, options);
+  });
+  const [result] = await window.InPlaceChat.maintainOwnedAccess([owner('paused')]);
+  expect(result.status).toBe('fulfilled');
+  expect(document.getElementById('sharingAccessNotice').hidden).toBe(true);
+});
+
+test('starting to share asks for the encryption password and continues once it is entered', async () => {
+  mount();
+  window.getStoredEncryptionKey.mockResolvedValue(null);
+  const unlockEncryption = jest.fn(() => {
+    window.getStoredEncryptionKey.mockResolvedValue('owner-local-key');
+    window.dispatchEvent(new Event('encryption:unlocked'));
+  });
+  window.DashboardHelpers = { getEncryptionKey: () => null, unlockEncryption };
+  const modal = document.createElement('div');
+  modal.id = 'decryptionPasswordModal';
+  document.body.append(modal);
+  let layerWhileOpen = null;
+  unlockEncryption.mockImplementationOnce(() => {
+    // The Share dialog is z-240; the password dialog must sit above it while waiting.
+    layerWhileOpen = modal.style.zIndex;
+    window.getStoredEncryptionKey.mockResolvedValue('owner-local-key');
+    window.dispatchEvent(new Event('encryption:unlocked'));
+  });
+  await expect(window.InPlaceChat.ensureIdentity()).resolves.toBeUndefined();
+  expect(Number(layerWhileOpen)).toBeGreaterThan(240);
+  expect(modal.style.zIndex).toBe('');
+  expect(unlockEncryption).toHaveBeenCalledTimes(1);
+  expect(window.SharedCrypto.privateKey).toHaveBeenCalledWith('owner-local-key', {}, 'user:owner');
+});
+
+test('skipping the password prompt stops sharing with a plain explanation', async () => {
+  mount();
+  window.getStoredEncryptionKey.mockResolvedValue(null);
+  const unlockEncryption = jest.fn(() => window.dispatchEvent(new Event('encryption:unlock-cancelled')));
+  window.DashboardHelpers = { getEncryptionKey: () => null, unlockEncryption };
+  const error = await window.InPlaceChat.ensureIdentity().catch(value => value);
+  expect(error.code).toBe('ENCRYPTION_LOCKED');
+  expect(error.message).toBe('Nothing was changed because the agent encryption password was not entered. Try again when you have it.');
+  expect(error.message).not.toMatch(/locked in this browser|terminal/);
+});
+
+test('background access upkeep never opens the password prompt', async () => {
+  mount();
+  window.getStoredEncryptionKey.mockResolvedValue(null);
+  const unlockEncryption = jest.fn();
+  window.DashboardHelpers = { getEncryptionKey: () => null, unlockEncryption };
+  const [locked] = await window.InPlaceChat.maintainOwnedAccess([owner('room')]);
+  expect(locked.reason.code).toBe('ENCRYPTION_LOCKED');
+  expect(unlockEncryption).not.toHaveBeenCalled();
 });
 
 test('one broken room does not prevent another room from admitting a participant', async () => {
@@ -154,6 +326,7 @@ test('an older unaccepted invitation still has an explicit Join action in the or
   const button = document.querySelector('#sharedConversationList button');
   expect(button.getAttribute('aria-label')).toBe('Join A colleague shared conversation');
   button.click();
+  for (let i = 0; i < 40; i++) await new Promise(resolve => setTimeout(resolve, 0));
   for (let i = 0; i < 20 && !selectChatContext.mock.calls.length; i++) await new Promise(resolve => setTimeout(resolve, 5));
   expect(window.fetch).toHaveBeenCalledWith('/api/user/shared/recipient-room/accept', expect.objectContaining({ method: 'POST' }));
   expect(selectChatContext).toHaveBeenCalledWith(invite);
@@ -251,4 +424,88 @@ test('access activation updates the composer and participant count while preserv
   expect(button.getAttribute('aria-label')).toBe('Manage sharing · 1 person');
   scope.updateSharedChatControl(null);
   expect(button.hidden).toBe(true);
+});
+
+test('skipping the dashboard password dialog tells a waiting share to stop', () => {
+  const dashboard = fs.readFileSync(path.join(__dirname, '../../public/js/dashboard.js'), 'utf8');
+  const skip = dashboard.slice(dashboard.indexOf('const handleSkip = () => {'), dashboard.indexOf('// Attach event listeners', dashboard.indexOf('const handleSkip = () => {')));
+  expect(skip).toContain("window.dispatchEvent(new Event('encryption:unlock-cancelled'))");
+});
+
+test('clicks that need the sharing key ask for the password; background loading does not', () => {
+  const body = name => script.slice(script.indexOf(`async function ${name}(`), script.indexOf('\n  }\n', script.indexOf(`async function ${name}(`)));
+  expect(body('sendMessageOnce')).toContain('initializeIdentity({ promptUnlock: true })');
+  expect(body('answerQuestion')).toContain('initializeIdentity({ promptUnlock: true })');
+  expect(body('loadTimeline')).not.toContain('promptUnlock');
+});
+
+test('a sharing key sealed by this browser moves to the password so other browsers can open it', async () => {
+  mount();
+  const publicKey = { kty: 'RSA', e: 'AQAB', n: 'modulus' };
+  const fetch = window.fetch;
+  window.fetch = jest.fn(async (url, options) => url === '/api/user/shared/identity' && options?.method !== 'PUT'
+    ? response({ private_key: { sealed: 'browser' }, public_key: publicKey }) : fetch(url, options));
+  window.SharedCrypto.deviceKey.mockResolvedValue('browser-key');
+  window.SharedCrypto.privateKey.mockImplementation(async key => {
+    if (key === 'browser-key') return 'owner-private-key';
+    if (key === 'owner-local-key' && window.SharedCrypto.encrypt.mock.calls.length) return 'owner-private-key';
+    throw new Error('OperationError');
+  });
+  window.SharedCrypto.decrypt = jest.fn().mockResolvedValue({ ...publicKey, d: 'secret', p: 'p', q: 'q' });
+  const [result] = await window.InPlaceChat.maintainOwnedAccess([owner('room')]);
+  expect(result.status).toBe('fulfilled');
+  expect(window.SharedCrypto.deviceKey).toHaveBeenCalledWith('user:owner', { create: false });
+  expect(window.SharedCrypto.encrypt).toHaveBeenCalledWith('owner-local-key', expect.objectContaining({ d: 'secret' }), 'user:owner');
+  const reseal = window.fetch.mock.calls.find(([url]) => url === '/api/user/shared/identity/private');
+  expect(reseal[1].method).toBe('PUT');
+  const body = JSON.parse(reseal[1].body);
+  // Only the public half goes in the clear; the private half is sealed with the password key.
+  expect(body.publicKey).toEqual(publicKey);
+  expect(body.privateKey.key).toBe('owner-local-key');
+  expect(JSON.stringify(body.publicKey)).not.toContain('secret');
+});
+
+test('a failed move to the password does not stop sharing in this browser', async () => {
+  mount();
+  const fetch = window.fetch;
+  window.fetch = jest.fn(async (url, options) => {
+    if (url === '/api/user/shared/identity' && options?.method !== 'PUT') return response({ private_key: {}, public_key: { n: 'modulus' } });
+    if (url === '/api/user/shared/identity/private') return response({ error: { message: 'unavailable' } }, 503);
+    return fetch(url, options);
+  });
+  window.SharedCrypto.deviceKey.mockResolvedValue('browser-key');
+  window.SharedCrypto.privateKey.mockImplementation(async key => {
+    if (key === 'browser-key') return 'owner-private-key';
+    if (window.SharedCrypto.encrypt.mock.calls.length) return 'owner-private-key';
+    throw new Error('OperationError');
+  });
+  window.SharedCrypto.decrypt = jest.fn().mockResolvedValue({ n: 'modulus', d: 'secret' });
+  const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+  const [result] = await window.InPlaceChat.maintainOwnedAccess([owner('room')]);
+  expect(result.status).toBe('fulfilled');
+  expect(warn).toHaveBeenCalled();
+  warn.mockRestore();
+});
+
+test('an old /shared#recover link lands on the dashboard with the Recover button shown, not run', async () => {
+  document.documentElement.replaceChild(document.createElement('body'), document.body);
+  window.history.replaceState(null, '', '/dashboard#recover');
+  const { recovered } = mountRecovery();
+  const notice = document.getElementById('sharingAccessNotice');
+  const button = notice.querySelector('button[data-sharing-recover]');
+  expect(notice.hidden).toBe(false);
+  expect(button.textContent).toBe('Recover shared encryption access');
+  // Recovery cannot be undone, so the link alone must change nothing.
+  expect(window.confirm).not.toHaveBeenCalled();
+  expect(recovered).toEqual([]);
+  // A reload must not bring the notice back.
+  expect(window.location.hash).toBe('');
+  // Healthy key upkeep keeps the button on screen.
+  await window.InPlaceChat.maintainOwnedAccess([]);
+  expect(notice.hidden).toBe(false);
+  button.click();
+  for (let i = 0; i < 40; i++) await new Promise(resolve => setTimeout(resolve, 0));
+  expect(window.confirm).toHaveBeenCalledTimes(1);
+  expect(recovered).toHaveLength(1);
+  expect(document.getElementById('sharingAccessNoticeText').textContent).toContain('Done.');
 });

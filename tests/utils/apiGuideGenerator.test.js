@@ -475,6 +475,8 @@ printf '%s:%s' "$CONSECUTIVE_FAILURES" "$run_success"`], { encoding: 'utf8', tim
       expect(cliScript).toContain('GOOGLE_GENAI_USE_VERTEXAI');
       expect(cliScript).toContain('Gemini model override');
       expect(cliScript).toContain("Falling back to Gemini's default model for this agent.");
+      expect(cliScript).toContain("Gemini model '$MODEL' needs Gemini API key");
+      expect(cliScript).not.toContain('Gemini model \\`$MODEL\\` needs Gemini API key');
     });
 
     it('searches common nvm locations for a compatible Node binary and prepends it to PATH', () => {
@@ -663,6 +665,7 @@ printf '%s:%s' "$CONSECUTIVE_FAILURES" "$run_success"`], { encoding: 'utf8', tim
       expect(cliScript).toContain('fetch_backend_models_for_provider()');
       expect(cliScript).toContain('/agent/models/sync');
       expect(cliScript).toContain('/agent/models?provider=');
+      expect(cliScript).toContain('{ clearRejected: true, clientVersion }');
     });
 
     it('offers current GPT-6 and GPT-5.6 models while keeping the accessible Terra default', () => {
@@ -670,6 +673,10 @@ printf '%s:%s' "$CONSECUTIVE_FAILURES" "$run_success"`], { encoding: 'utf8', tim
       expect(cliScript).toContain('gpt-6-astra (GPT-6 Astra - requires eligible access)');
       expect(cliScript).toContain('gpt-6-sol (GPT-6 Sol - latest coding model)');
       expect(cliScript).toContain('gpt-6.1-sol (GPT-6.1 Sol - latest balanced model)');
+      expect(cliScript).toContain('gpt-6.2-sol (GPT-6.2 Sol - newest fast coding model)');
+      expect(cliScript).toContain('gpt-6.2-astra (GPT-6.2 Astra - newest Astra)');
+      expect(cliScript).toContain('gemini-4-neon-high (Gemini 4 Neon High)');
+      expect(cliScript).toContain('gemini-4-hydrogen-high (Gemini 4 Hydrogen High)');
       expect(cliScript).toContain('gpt-6-luna (GPT-6 Luna - fastest)');
       expect(cliScript).toContain('gpt-5.6-terra (GPT-5.6 Terra - verified default)');
       expect(cliScript).toContain('gpt-5.6-luna (GPT-5.6 Luna - fastest)');
@@ -692,6 +699,7 @@ printf '%s:%s' "$CONSECUTIVE_FAILURES" "$run_success"`], { encoding: 'utf8', tim
     });
 
     it('offers current Claude and Copilot fallback model choices', () => {
+      expect(cliScript).toContain('claude-fable-5-2 (Claude Fable 5.2 - most capable)');
       expect(cliScript).toContain('claude-fable-5-1 (Claude Fable 5.1 - most capable)');
       expect(cliScript).toContain('claude-mythos-5-1 (Claude Mythos 5.1 - invite only)');
       expect(cliScript).toContain('claude-opus-5-5 (Claude Opus 5.5 - latest coding model)');
@@ -706,7 +714,10 @@ printf '%s:%s' "$CONSECUTIVE_FAILURES" "$run_success"`], { encoding: 'utf8', tim
       expect(cliScript).toContain('claude-opus-4.7 (Claude Opus 4.7)');
       expect(cliScript).toContain('gpt-5.4-mini (GPT 5.4 Mini)');
       expect(cliScript).toContain('gpt-5.3-codex (GPT 5.3 Codex)');
+      expect(cliScript).toContain('gemini-4-carbon (Gemini 4 Carbon - most capable)');
       expect(cliScript).toContain('gemini-3.8-flash (Gemini 3.8 Flash)');
+      expect(cliScript).toContain('anthropic/claude-fable-5.2 (Claude Fable 5.2 - most capable)');
+      expect(cliScript).toContain('google/gemini-4-carbon (Gemini 4 Carbon - most capable)');
     });
 
     it('offers Antigravity provider/model choices and runs agy in print mode', () => {

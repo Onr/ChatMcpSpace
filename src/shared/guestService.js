@@ -113,8 +113,24 @@ function requestNote(value) {
 
 function passwordValue(value) {
   if (value === undefined || value === null || value === '') return null;
-  s.check(typeof value === 'string' && value.length >= 12 && Buffer.byteLength(value, 'utf8') <= 72, 400, 'Guest password must be 12–72 UTF-8 bytes');
+  // The link itself carries a 256-bit secret; the password is a second,
+  // rate-limited gate the owner tells people separately, so keep it typeable.
+  s.check(typeof value === 'string' && value.length >= 6 && Buffer.byteLength(value, 'utf8') <= 72, 400, 'Guest password must be 6–72 characters');
   return value;
+}
+
+function booleanValue(value, name) {
+  s.check(typeof value === 'boolean', 400, `${name} must be a boolean`);
+  return value;
+}
+
+// AES-GCM ciphertext made in a browser ({ v, iv, data }). The server cannot open it.
+function sealedValue(value, maxData, name) {
+  s.check(value && typeof value === 'object' && !Array.isArray(value) && value.v === 1 &&
+    typeof value.iv === 'string' && /^[A-Za-z0-9+/=]{16,24}$/.test(value.iv) &&
+    typeof value.data === 'string' && value.data.length > 0 && value.data.length <= maxData &&
+    /^[A-Za-z0-9+/=]+$/.test(value.data), 400, `Invalid ${name}`);
+  return { v: 1, iv: value.iv, data: value.data };
 }
 
 function publicShare(share) {
@@ -126,7 +142,8 @@ function publicShare(share) {
   } = share;
   return {
     ...safe,
-    shareId: share.share_id
+    shareId: share.share_id,
+    hasPassword: Boolean(share.password_hash)
   };
 }
 
@@ -168,6 +185,7 @@ async function createOwnerShare(ownerId, body = {}) {
   const expiresAt = futureExpiry(body.expiresAt);
   const maxMessages = messageLimit(body.maxMessages);
   const mode = accessMode(body.accessMode);
+  const autoAdmit = body.autoAdmit === undefined ? false : booleanValue(body.autoAdmit, 'autoAdmit');
   const title = body.title || 'Guest shared work';
   const rawSecret = newLinkSecret();
   const passwordHash = password ? await bcrypt.hash(password, 12) : null;
@@ -190,8 +208,9 @@ async function createOwnerShare(ownerId, body = {}) {
     } else {
       agents = await ownerAgents(client, ownerId, body.agentIds);
     }
-    const share = await one(client, `INSERT INTO guest_shares(owner_id,token_hash,password_hash,room_mode,expires_at,max_messages,access_mode)
-      VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING *`, [s.uuid(ownerId), tokenHash(rawSecret), passwordHash, roomMode, expiresAt, maxMessages, mode]);
+    s.check(!autoAdmit || roomMode === 'common', 400, 'Automatic joining needs a common guest conversation');
+    const share = await one(client, `INSERT INTO guest_shares(owner_id,token_hash,password_hash,room_mode,expires_at,max_messages,access_mode,auto_admit)
+      VALUES($1,$2,$3,$4,$5,$6,$7,$8) RETURNING *`, [s.uuid(ownerId), tokenHash(rawSecret), passwordHash, roomMode, expiresAt, maxMessages, mode, autoAdmit]);
     for (const agent of agents) {
       const room = roomMode === 'common'
         ? linkedConversation && linkedConversation.agent_id === agent.agent_id
@@ -282,11 +301,21 @@ async function updateOwnerShare(ownerId, shareId, body = {}) {
       values.push(accessMode(body.accessMode));
       changes.push(`access_mode=$${values.length}`);
     }
+    // Turning automatic joining on or off affects only people who join later.
+    if (body.autoAdmit !== undefined) {
+      const autoAdmit = booleanValue(body.autoAdmit, 'autoAdmit');
+      s.check(!autoAdmit || current.room_mode === 'common', 400, 'Automatic joining needs a common guest conversation');
+      values.push(autoAdmit);
+      changes.push(`auto_admit=$${values.length}`);
+    }
     let rawSecret = null;
     if (body.replaceLink === true) {
       rawSecret = newLinkSecret();
       values.push(tokenHash(rawSecret));
       changes.push(`token_hash=$${values.length}`);
+      // The old link's key secret must stop unlocking anything.
+      changes.push('link_vault=NULL');
+      await client.query('DELETE FROM guest_share_sealed_keys WHERE share_id=$1', [current.share_id]);
       bumpRevision = true;
     }
     if (body.password !== undefined) {
@@ -298,6 +327,8 @@ async function updateOwnerShare(ownerId, shareId, body = {}) {
     }
     if (body.revoked === true) {
       await rotateRemovedGuestRooms(client, current.share_id, null);
+      await client.query('DELETE FROM guest_share_sealed_keys WHERE share_id=$1', [current.share_id]);
+      changes.push('link_vault=NULL');
       changes.push('revoked_at=NOW()');
       bumpRevision = true;
     }
@@ -648,6 +679,7 @@ async function guestRoomsInTransaction(client, access) {
     if (!member) {
       member = await one(client, `INSERT INTO shared_guest_members(conversation_id,share_id,guest_id,status)
         VALUES($1,$2,$3,'pending') RETURNING *`, [roomId, access.share.share_id, access.guest.guest_id]);
+      await require('./messageAudience').stampHistoryStart(client, 'shared_guest_members', roomId, access.guest.guest_id);
     } else {
       s.check(member.status !== 'removed', 403, 'Guest conversation membership was removed');
     }
@@ -728,7 +760,8 @@ async function guestRoomContext({ sessionId, sessionTokenHash, roomId }) {
         membershipVersion: room.membership_version,
         rotationRequired: room.rotation_required,
         runtimeLastSeenAt: runtime?.last_seen_at || null,
-        executionUncertain: Boolean(runtime?.execution_uncertain)
+        executionUncertain: Boolean(runtime?.execution_uncertain),
+        historyFromJoin: await require('./messageAudience').historyFloor(client, room.id, { kind: 'guest', id: roomAccess.guest.guest_id }) > 0
       },
       member: {
         kind: 'guest',
@@ -921,10 +954,14 @@ async function addGuestMember({ shareId, guestId: id, roomId, status = 'pending'
       WHERE share_id=$1 AND room_id=$2 AND removed_at IS NULL`, [shareId, s.uuid(roomId)]);
     s.check(mapping, 403, 'Conversation is outside this guest share');
     s.check(['pending', 'active'].includes(status), 400, 'Invalid guest membership status');
-    return one(client, `INSERT INTO shared_guest_members(conversation_id,share_id,guest_id,status,activated_at)
+    const prior = await one(client, 'SELECT status FROM shared_guest_members WHERE conversation_id=$1 AND guest_id=$2', [roomId, guest.guest_id]);
+    const member = await one(client, `INSERT INTO shared_guest_members(conversation_id,share_id,guest_id,status,activated_at)
       VALUES($1,$2,$3,$4::varchar(20),CASE WHEN $4::varchar(20)='active' THEN NOW() ELSE NULL END)
       ON CONFLICT(conversation_id,guest_id) DO UPDATE SET status=$4::varchar(20),activated_at=CASE WHEN $4::varchar(20)='active' THEN NOW() ELSE shared_guest_members.activated_at END,removed_at=NULL
       RETURNING *`, [roomId, shareId, guest.guest_id, status]);
+    // A new or returning guest starts here; an existing member keeps their history.
+    if (!prior || prior.status === 'removed') await require('./messageAudience').stampHistoryStart(client, 'shared_guest_members', roomId, guest.guest_id);
+    return member;
   });
 }
 
@@ -1195,17 +1232,19 @@ async function guestHistory({ sessionId, sessionTokenHash, roomId, after = 0, si
     if (before !== null) {
       s.check(/^\d+$/.test(String(before)), 400, 'Invalid history cursor');
       const filter = await require('./messageAudience').visibilityFilter(client, viewer, 3);
+      const floor = require('./messageAudience').historyClause(await require('./messageAudience').historyFloor(client, roomId, viewer));
       const limitPosition = filter ? 4 : 3;
       const rows = (await client.query(`SELECT m.*,COALESCE(si.display_name,gp.display_name) AS display_name
         FROM shared_messages m LEFT JOIN shared_identities si ON si.principal=CASE
           WHEN m.sender_user_id IS NOT NULL THEN 'user:' || m.sender_user_id::text
           WHEN m.sender_agent_id IS NOT NULL THEN 'agent:' || m.sender_agent_id::text ELSE NULL END
         LEFT JOIN guest_principals gp ON gp.guest_id=m.sender_guest_id
-        WHERE m.conversation_id=$1 AND m.seq<$2 ${filter} ORDER BY m.seq DESC LIMIT $${limitPosition}`,
+        WHERE m.conversation_id=$1 AND m.seq<$2 ${filter} ${floor} ORDER BY m.seq DESC LIMIT $${limitPosition}`,
         [roomId, before, ...(filter ? [JSON.stringify([viewer])] : []), Number(limit)])).rows;
       return rows.reverse();
     }
     const filter = await require('./messageAudience').visibilityFilter(client, viewer, 4);
+    const floor = require('./messageAudience').historyClause(await require('./messageAudience').historyFloor(client, roomId, viewer));
     const limitPosition = filter ? 5 : 4;
     return (await client.query(`SELECT m.*,COALESCE(si.display_name,gp.display_name) AS display_name
       FROM shared_messages m
@@ -1214,7 +1253,7 @@ async function guestHistory({ sessionId, sessionTokenHash, roomId, after = 0, si
         WHEN m.sender_agent_id IS NOT NULL THEN 'agent:' || m.sender_agent_id::text
         ELSE NULL END
       LEFT JOIN guest_principals gp ON gp.guest_id=m.sender_guest_id
-      WHERE m.conversation_id=$1 AND (m.seq>$2 OR ($3::timestamptz IS NOT NULL AND m.deleted_at>$3)) ${filter} ORDER BY m.seq LIMIT $${limitPosition}`, [roomId, after, since,
+      WHERE m.conversation_id=$1 AND (m.seq>$2 OR ($3::timestamptz IS NOT NULL AND m.deleted_at>$3)) ${filter} ${floor} ORDER BY m.seq LIMIT $${limitPosition}`, [roomId, after, since,
         ...(filter ? [JSON.stringify([viewer])] : []), Number(limit)])).rows;
   });
 }
@@ -1258,7 +1297,104 @@ async function requestAccountAccess(userId, verifiedShare, note) {
   });
 }
 
+async function retainedKeyVersions(client, room) {
+  const versions = new Set((await client.query('SELECT DISTINCT key_version FROM shared_messages WHERE conversation_id=$1 AND deleted_at IS NULL',
+    [room.id])).rows.map(row => Number(row.key_version)));
+  versions.add(Number(room.key_version));
+  return [...versions].sort((a, b) => a - b);
+}
+
+// Owner: store conversation keys sealed in the browser with the link's private
+// key secret, plus the owner-encrypted copy of the link. Both are ciphertext.
+async function storeLinkKeys(ownerId, shareId, body = {}) {
+  return tx(async client => {
+    const share = await ownerShare(client, ownerId, shareId, true);
+    s.check(shareExpiry(share), 409, 'Guest share is unavailable');
+    s.check(share.room_mode === 'common', 400, 'Link keys need a common guest conversation');
+    const roomId = s.uuid(body.conversationId);
+    const mapping = await one(client, 'SELECT room_id FROM guest_share_agents WHERE share_id=$1 AND room_id=$2 AND removed_at IS NULL', [share.share_id, roomId]);
+    s.check(mapping, 404, 'Conversation is outside this guest share');
+    const room = await one(client, 'SELECT id,key_version,rotation_required FROM shared_conversations WHERE id=$1 AND owner_id=$2 FOR UPDATE', [roomId, share.owner_id]);
+    s.check(room, 404, 'Shared conversation not found');
+    s.check(Array.isArray(body.keys) && body.keys.length <= 500, 400, 'Invalid link keys');
+    for (const entry of body.keys) {
+      const version = Number(entry?.keyVersion);
+      s.check(Number.isInteger(version) && version > 0 && version <= Number(room.key_version), 400, 'Invalid link key version');
+      await client.query(`INSERT INTO guest_share_sealed_keys(share_id,conversation_id,key_version,sealed_key)
+        VALUES($1,$2,$3,$4) ON CONFLICT (share_id,conversation_id,key_version) DO UPDATE SET sealed_key=EXCLUDED.sealed_key`,
+      [share.share_id, roomId, version, JSON.stringify(sealedValue(entry.sealedKey, 256, 'sealed link key'))]);
+    }
+    if (body.linkVault !== undefined) {
+      await client.query('UPDATE guest_shares SET link_vault=$2,updated_at=NOW() WHERE share_id=$1',
+        [share.share_id, body.linkVault === null ? null : JSON.stringify(sealedValue(body.linkVault, 1024, 'saved link'))]);
+    }
+    const sealed = (await client.query('SELECT key_version FROM guest_share_sealed_keys WHERE share_id=$1 AND conversation_id=$2 ORDER BY key_version',
+      [share.share_id, roomId])).rows.map(row => Number(row.key_version));
+    const required = await retainedKeyVersions(client, room);
+    return { sealedVersions: sealed, requiredVersions: required, ready: !room.rotation_required && required.every(version => sealed.includes(version)) };
+  });
+}
+
+// Guest: the sealed keys for one room. Only a session that passed the link and
+// password checks gets here; opening them also needs the link's key secret.
+async function guestLinkKeys({ sessionId, sessionTokenHash, roomId }) {
+  return tx(async client => {
+    const access = await currentGuestAccessInTransaction(client, sessionId, sessionTokenHash, roomId, false);
+    s.check(access.member.status !== 'removed', 403, 'Guest conversation membership was removed');
+    // On links where the owner approves each person, keys stay with the owner.
+    const sealedKeys = access.share.auto_admit !== true ? [] : (await client.query('SELECT key_version,sealed_key FROM guest_share_sealed_keys WHERE share_id=$1 AND conversation_id=$2 ORDER BY key_version',
+      [access.share.share_id, access.room.id])).rows.map(row => ({ keyVersion: Number(row.key_version), sealedKey: row.sealed_key }));
+    return {
+      autoAdmit: access.share.auto_admit === true,
+      status: access.member.status,
+      rotationRequired: access.room.rotation_required === true,
+      requiredVersions: await retainedKeyVersions(client, access.room),
+      sealedKeys
+    };
+  });
+}
+
+// Guest: join a link that admits people automatically. The browser opened the
+// sealed keys with the link's key secret and re-wrapped them to its own key.
+async function selfAdmitGuest({ sessionId, sessionTokenHash, roomId, envelopes }) {
+  return tx(async client => {
+    const access = await currentGuestAccessInTransaction(client, sessionId, sessionTokenHash, roomId, false);
+    const { share, room, member, guest } = access;
+    s.check(member.status !== 'removed', 403, 'Guest conversation membership was removed');
+    if (member.status === 'active') return { status: 'active' };
+    s.check(share.auto_admit === true && share.room_mode === 'common', 403, 'The owner approves each person for this link');
+    s.check(guest.public_key, 409, 'Guest identity is not registered');
+    s.check(!room.rotation_required, 409, 'The owner needs to open this chat once before new people can join');
+    const required = await retainedKeyVersions(client, room);
+    const sealed = new Set((await client.query('SELECT key_version FROM guest_share_sealed_keys WHERE share_id=$1 AND conversation_id=$2',
+      [share.share_id, room.id])).rows.map(row => Number(row.key_version)));
+    s.check(required.every(version => sealed.has(version)), 409, 'The owner needs to open this chat once before new people can join');
+    s.check(Array.isArray(envelopes) && envelopes.length <= 500, 400, 'Invalid guest key envelopes');
+    const byVersion = new Map();
+    for (const entry of envelopes) {
+      const version = Number(entry?.keyVersion);
+      s.check(Number.isInteger(version) && required.includes(version), 400, 'Invalid guest key version');
+      byVersion.set(version, wrappedKey(entry.wrappedKey));
+    }
+    s.check(required.every(version => byVersion.has(version)), 400, 'Every conversation key version is required');
+    const principal = `guest:${guest.guest_id}`;
+    for (const [version, wrapped] of byVersion) {
+      await client.query(`INSERT INTO shared_key_envelopes(conversation_id,key_version,principal,wrapped_key)
+        VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING`, [room.id, version, principal, wrapped]);
+    }
+    await client.query(`UPDATE shared_guest_members SET status='active',activated_at=COALESCE(activated_at,NOW()),
+      approved_at=COALESCE(approved_at,NOW()),removed_at=NULL
+      WHERE conversation_id=$1 AND share_id=$2 AND guest_id=$3`, [room.id, share.share_id, guest.guest_id]);
+    await client.query('UPDATE shared_conversations SET membership_version=membership_version+1 WHERE id=$1', [room.id]);
+    await auditGuest(client, { roomId: room.id, shareId: share.share_id, guestId: guest.guest_id, action: 'guest_joined_with_link' });
+    return { status: 'active' };
+  });
+}
+
 module.exports = {
+  storeLinkKeys,
+  guestLinkKeys,
+  selfAdmitGuest,
   requestAccountAccess,
   createOwnerShare,
   listOwnerShares,

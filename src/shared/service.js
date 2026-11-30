@@ -81,8 +81,9 @@ async function agentRoom(c, roomId, agentId) {
   check(room, 404, 'Shared conversation not found');
   return room;
 }
-async function sharingSettings(userId, roomId, enabled) {
+async function sharingSettings(userId, roomId, enabled, shareHistory) {
   check(enabled === undefined || typeof enabled === 'boolean', 400, 'enabled must be a boolean');
+  check(shareHistory === undefined || typeof shareHistory === 'boolean', 400, 'shareHistory must be a boolean');
   return tx(async c => {
     const room = await roomAccess(c, roomId, userId);
     check(room.owner_id === userId, 403, 'Only the owner can change sharing');
@@ -91,7 +92,17 @@ async function sharingSettings(userId, roomId, enabled) {
       await c.query('UPDATE shared_conversations SET sharing_enabled=$2 WHERE id=$1', [roomId, enabled]);
       await audit(c, roomId, userId, enabled ? 'sharing_enabled' : 'sharing_disabled');
     }
-    return { enabled: enabled === undefined ? room.sharing_enabled !== false : enabled };
+    const historySetting = await require('./messageAudience').hasHistorySetting(c);
+    check(shareHistory === undefined || historySetting, 409, 'Apply the shared-history migration before changing history visibility');
+    if (shareHistory !== undefined && shareHistory !== (room.share_history !== false)) {
+      await c.query('UPDATE shared_conversations SET share_history=$2 WHERE id=$1', [roomId, shareHistory]);
+      await audit(c, roomId, userId, shareHistory ? 'history_shown' : 'history_hidden');
+    }
+    return {
+      enabled: enabled === undefined ? room.sharing_enabled !== false : enabled,
+      shareHistory: shareHistory === undefined ? room.share_history !== false : shareHistory,
+      historySetting
+    };
   });
 }
 async function approveGuest(userId, roomId, guestId) {
@@ -132,6 +143,7 @@ async function decideAccountRequest(userId, roomId, requestId, approve) {
         await c.query(`INSERT INTO shared_members(conversation_id,user_id,role,status,invited_by)
           VALUES($1,$2,'participant','pending',$3)
           ON CONFLICT(conversation_id,user_id) DO UPDATE SET role='participant',status='pending',invited_by=$3,expires_at=NULL`, [roomId, request.user_id, userId]);
+        await require('./messageAudience').stampHistoryStart(c, 'shared_members', roomId, request.user_id);
         await c.query('UPDATE shared_conversations SET membership_version=membership_version+1 WHERE id=$1', [roomId]);
       }
     }
@@ -284,6 +296,7 @@ async function invite(userId, roomId, body) {
     check(!prior || prior.status === 'removed', 409, 'User is already invited or a member');
     await c.query(`INSERT INTO shared_members(conversation_id,user_id,role,status,invited_by,expires_at)
       VALUES($1,$2,$3,'invited',$4,$5) ON CONFLICT(conversation_id,user_id) DO UPDATE SET role=$3,status='invited',invited_by=$4,expires_at=$5`, [roomId, u.user_id, role, userId, new Date(Date.now() + 7 * 86400000)]);
+    await require('./messageAudience').stampHistoryStart(c, 'shared_members', roomId, u.user_id);
     await c.query('UPDATE shared_conversations SET membership_version=membership_version+1 WHERE id=$1', [roomId]);
     await audit(c, roomId, userId, 'invite', u.user_id);
     return {
@@ -472,6 +485,7 @@ async function timeline(c, roomId, after = 0, agentContext = false, viewer = nul
     const guestSchema = await one(c, `SELECT table_name FROM information_schema.tables
       WHERE table_schema=current_schema() AND table_name='guest_principals'`);
     const filter = await require('./messageAudience').visibilityFilter(c, viewer, 3);
+    const floor = require('./messageAudience').historyClause(await require('./messageAudience').historyFloor(c, roomId, viewer));
     const limitPosition = filter ? 4 : 3;
     const rows = (await c.query(`SELECT m.*,${guestSchema ? 'COALESCE(si.display_name,gp.display_name) AS display_name' : 'si.display_name'}
       FROM shared_messages m LEFT JOIN shared_identities si
@@ -479,7 +493,7 @@ async function timeline(c, roomId, after = 0, agentContext = false, viewer = nul
           ${guestSchema ? "WHEN m.sender_guest_id IS NOT NULL THEN 'guest:' || m.sender_guest_id::text" : ''}
           ELSE 'agent:' || m.sender_agent_id::text END
       ${guestSchema ? 'LEFT JOIN guest_principals gp ON gp.guest_id=m.sender_guest_id' : ''}
-      WHERE m.conversation_id=$1 AND m.seq<$2 ${filter} ORDER BY m.seq DESC LIMIT $${limitPosition}`,
+      WHERE m.conversation_id=$1 AND m.seq<$2 ${filter} ${floor} ORDER BY m.seq DESC LIMIT $${limitPosition}`,
       [roomId, before, ...(filter ? [JSON.stringify([viewer])] : []), Number(limit)])).rows;
     return rows.reverse();
   }
@@ -489,15 +503,24 @@ async function timeline(c, roomId, after = 0, agentContext = false, viewer = nul
     WHERE table_schema=current_schema() AND table_name='shared_messages' AND column_name='agent_context_eligible'`) : null;
   const contextFilter = contextSchema ? 'AND m.agent_context_eligible=TRUE' : '';
   const audienceFilter = await require('./messageAudience').visibilityFilter(c, viewer, 4);
-  const limitPosition = audienceFilter ? 5 : 4;
+  const historyFilter = require('./messageAudience').historyClause(await require('./messageAudience').historyFloor(c, roomId, viewer));
+  // The owner's notes for the agent guide every turn, including a guest's or
+  // member's. Only the agent receives them here; people never do.
+  const ownerNotes = agentContext && audienceFilter
+    ? (await one(c, 'SELECT owner_id FROM shared_conversations WHERE id=$1', [roomId]))?.owner_id : null;
+  const scopeFilter = ownerNotes
+    ? `AND ((TRUE ${audienceFilter} ${historyFilter}) OR (m.sender_user_id=$5::uuid AND m.recipient_principals=$6::jsonb))`
+    : `${audienceFilter} ${historyFilter}`;
+  const limitPosition = ownerNotes ? 7 : audienceFilter ? 5 : 4;
   return (await c.query(`SELECT m.*,${guestSchema ? 'COALESCE(si.display_name,gp.display_name) AS display_name' : 'si.display_name'}
     FROM shared_messages m LEFT JOIN shared_identities si
     ON si.principal=CASE WHEN m.sender_user_id IS NOT NULL THEN 'user:' || m.sender_user_id::text
       ${guestSchema ? "WHEN m.sender_guest_id IS NOT NULL THEN 'guest:' || m.sender_guest_id::text" : ''}
       ELSE 'agent:' || m.sender_agent_id::text END
     ${guestSchema ? 'LEFT JOIN guest_principals gp ON gp.guest_id=m.sender_guest_id' : ''}
-    WHERE m.conversation_id=$1 AND (m.seq>$2 OR ($3::timestamptz IS NOT NULL AND m.deleted_at>$3)) ${contextFilter} ${audienceFilter} ORDER BY m.seq LIMIT $${limitPosition}`, [roomId, after, since,
-      ...(audienceFilter ? [JSON.stringify([viewer])] : []), Number(limit)])).rows;
+    WHERE m.conversation_id=$1 AND (m.seq>$2 OR ($3::timestamptz IS NOT NULL AND m.deleted_at>$3)) ${contextFilter} ${scopeFilter} ORDER BY m.seq LIMIT $${limitPosition}`, [roomId, after, since,
+      ...(audienceFilter ? [JSON.stringify([viewer])] : []),
+      ...(ownerNotes ? [ownerNotes, JSON.stringify([{ kind: 'user', id: ownerNotes }])] : []), Number(limit)])).rows;
 }
 async function history(userId, roomId, after, since = null, before = null, limit = 200) {
   return tx(async c => {
@@ -568,7 +591,7 @@ async function insertMessage(c, room, principal, body, batchId = null) {
     addressedPrincipals,
     replies
   } = await validateMessage(c, room, body, agent, principal);
-  let recipients = await agentDeliveryRecipients(c, room, body, agent, addressedPrincipals, addressed);
+  let recipients = await agentDeliveryRecipients(c, room, body, agent, addressedPrincipals, addressed, principal);
   if (body.kind === 'answer' && body.questionId && await require('./messageAudience').hasAudience(c)) {
     const question = await one(c, 'SELECT recipient_principals FROM shared_messages WHERE id=$1 AND conversation_id=$2', [body.questionId, room.id]);
     recipients = question?.recipient_principals || [];
@@ -587,8 +610,18 @@ async function insertMessage(c, room, principal, body, batchId = null) {
   for (const id of files) await c.query('UPDATE shared_files SET message_id=$2 WHERE id=$1', [id, body.id]);
   return result;
 }
-async function agentDeliveryRecipients(c, room, body, agent, typed, users) {
-  if (!agent) { check(body.audience === undefined, 403, 'Only agents choose reply delivery'); return null; }
+async function agentDeliveryRecipients(c, room, body, agent, typed, users, principal = null) {
+  if (!agent) {
+    if (body.audience === undefined) return null;
+    // People cannot pick reply recipients, but the owner may write a note that
+    // only the agent (and the owner) can read.
+    check(body.audience && body.audience.mode === 'agent' && body.audience.principals === undefined, 403, 'Only agents choose reply delivery');
+    check(users.length === 0 && !typed?.length, 400, 'A note for the agent cannot be addressed to other people');
+    check(body.kind !== 'answer', 400, 'Answers stay visible to the question audience');
+    check(room.owner_id === principal?.split(':')[1], 403, 'Only the owner can send a note just for the agent');
+    check(await require('./messageAudience').hasAudience(c), 409, 'Apply the message-recipient migration before private notes');
+    return [{ kind: 'user', id: room.owner_id }];
+  }
   let targets = typed?.length ? typed : users.map(id => ({ kind: 'user', id }));
   if (body.audience !== undefined) {
     check(body.audience && ['owner', 'selected', 'all'].includes(body.audience.mode), 400, 'Invalid reply audience');
@@ -1181,9 +1214,10 @@ async function finish(agentId, runtimeId, batchId, body, credentialId = null) {
       }
     }
     check(Array.isArray(body.messages) && body.messages.length > 0 && body.messages.length <= 20, 400, 'Return 1–20 replies');
+    const privateBatch = await batchHasAgentOnlyNote(c, room, batchId);
     for (const reply of body.messages) {
       check(reply.kind !== 'answer' && !reply.questionId, 400, 'Agent cannot answer human questions');
-      await insertMessage(c, room, `agent:${agentId}`, reply, batchId);
+      await insertMessage(c, room, `agent:${agentId}`, privateBatch ? ownerOnlyByDefault(reply) : reply, batchId);
     }
     if (await hasAgentReadReceipts(c)) await c.query(`UPDATE shared_messages SET agent_read_at=COALESCE(agent_read_at,NOW())
       WHERE batch_id=$1 AND sender_agent_id IS NULL`, [batchId]);
@@ -1202,6 +1236,18 @@ async function finish(agentId, runtimeId, batchId, body, credentialId = null) {
   if (deferredError) throw deferredError;
   return result;
 }
+// A reply to the owner's private note stays private unless the agent names a
+// wider audience. Older runner bundles never set one, so the server decides.
+async function batchHasAgentOnlyNote(c, room, batchId) {
+  if (!await require('./messageAudience').hasAudience(c)) return false;
+  const rows = (await c.query('SELECT sender_user_id,recipient_principals FROM shared_messages WHERE batch_id=$1 AND sender_user_id IS NOT NULL', [batchId])).rows;
+  return rows.some(row => require('./messageAudience').agentOnly(row, room.owner_id));
+}
+function ownerOnlyByDefault(reply) {
+  const named = (Array.isArray(reply?.addressedTo) && reply.addressedTo.length) ||
+    (Array.isArray(reply?.addressedToPrincipals) && reply.addressedToPrincipals.length);
+  return reply?.audience !== undefined || named ? reply : { ...reply, audience: { mode: 'owner' } };
+}
 async function control(userId, roomId, body) {
   return tx(async c => {
     const targetRoom = await one(c, 'SELECT agent_id FROM shared_conversations WHERE id=$1', [uuid(roomId)]);
@@ -1211,7 +1257,10 @@ async function control(userId, roomId, body) {
     if (body.action === 'stop') {
       await c.query('UPDATE agents SET stop_requested_at=NOW() WHERE agent_id=$1', [room.agent_id]);
     } else if (body.action === 'profile') {
-      const rt = await one(c, 'SELECT capabilities FROM shared_runtimes WHERE agent_id=$1', [room.agent_id]);
+      // The provider and model belong to the owner's own agent setup; managers
+      // run the room but must not reconfigure the owner's machine.
+      check(room.owner_id === userId, 403, 'Only the agent owner can change its provider or model');
+      const rt =await one(c, 'SELECT capabilities FROM shared_runtimes WHERE agent_id=$1', [room.agent_id]);
       check(rt?.capabilities.profiles.some(p => p.provider === body.provider && p.model === body.model), 400, 'Choose an owner-configured runtime profile');
       // Only these two fields change. Never reconstruct or overwrite permission configuration.
       const agent = await one(c, 'SELECT runtime_config FROM agents WHERE agent_id=$1 FOR UPDATE', [room.agent_id]);

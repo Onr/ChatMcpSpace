@@ -134,7 +134,12 @@ describe('Mobile layout regression guards', () => {
     expect(js).toMatch(/forceScrollToBottomOnNextRender = true/);
     expect(js).toMatch(/let forceScrollToBottomUntil = 0/);
     expect(js).toMatch(/forceScrollToBottomUntil = Date\.now\(\) \+ 2500/);
-    expect(js).toMatch(/const shouldForceBottom = !append && \(forceScrollToBottomOnNextRender \|\| Date\.now\(\) < forceScrollToBottomUntil\)/);
+    expect(js).toMatch(/const isLatestPinned = \(\) => forceScrollToBottomOnNextRender \|\| Date\.now\(\) < forceScrollToBottomUntil/);
+    expect(js).toMatch(/const shouldForceBottom = !append && \(pinLatestWhileDrawing \? !readerScrolledAwayWhileDrawing : isLatestPinned\(\)\)/);
+    // A chat that draws in batches stays on the latest message while it draws.
+    expect(js).toMatch(/const prependDrawnBatch = \(\) => \{[\s\S]*?conversationArea\.prepend\(pendingElements\);[\s\S]*?if \(!readerScrolledAwayWhileDrawing\) \{\s*conversationArea\.scrollTop = Math\.max\(0, conversationArea\.scrollHeight - conversationArea\.clientHeight\)/);
+    // Opening or drawing a chat never starts the full-history load.
+    expect(js).toMatch(/if \(conversationRendersInFlight > 0 \|\| forceScrollToBottomOnNextRender\) return;\s*if \(Date\.now\(\) < forceScrollToBottomUntil\) return;\s*loadOlderMessagesInBackground/);
     expect(js).toMatch(/const settleAtBottom = \(\) => \{[\s\S]*?conversationArea\.scrollTop = bottomScrollTop/);
     expect(js).toMatch(/requestAnimationFrame\(\(\) => \{[\s\S]*?settleAtBottom\(\);/);
   });
@@ -320,7 +325,11 @@ describe('Mobile layout regression guards', () => {
     expect(js).toMatch(/function pauseActiveMessagePlayback\(\)/);
     expect(js).toMatch(/saveMessageTtsCheckpoint\(session\.key, session\.text, session\.offset, session\.rate\)/);
     expect(js).toMatch(/utterance\.onboundary = \(event\) => \{/);
-    expect(js).toMatch(/startOffset \+ Math\.max\(0, Number\(event\.charIndex\) \|\| 0\)/);
+    expect(js).toMatch(/chunk\.start \+ Math\.max\(0, Number\(event\.charIndex\) \|\| 0\)/);
+    // Android Chrome rejects long utterances, so messages are spoken in short chunks.
+    expect(js).toMatch(/const MESSAGE_TTS_MAX_CHUNK_CHARS = \d+;/);
+    expect(js).toMatch(/splitMessageTtsChunks\(spokenText\)/);
+    expect(js).toMatch(/if \(wasBusy\) setTimeout\(\(\) => speakChunk\(0\), \d+\)/);
     expect(js).toMatch(/\.message-tts-word/);
     expect(js).toMatch(/startOffset: Number\(word\.dataset\.offset \|\| 0\)/);
     expect(js).toMatch(/MESSAGE_TTS_CHECKPOINT_LIMIT/);

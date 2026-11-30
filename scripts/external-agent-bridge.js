@@ -20,12 +20,43 @@ const REPLY_TYPE = 'chatmcpspace.bridge_reply.v1';
 const MAX_ATTACHMENT_BYTES = 20 * 1_000_000;
 const INACTIVITY_SHUTDOWN_MS = 30 * 24 * 60 * 60 * 1000;
 const MIME_TYPES = { '.txt': 'text/plain', '.md': 'text/markdown', '.json': 'application/json', '.pdf': 'application/pdf',
-  '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp' };
+  '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp', '.bmp': 'image/bmp' };
+const ALLOWED_UPDATE_FILES = new Set(['message_helper.py', 'agent-runner.sh', 'AGENT_INSTRUCTIONS.md', 'ONESHOT_AGENT_INSTRUCTIONS.md']);
+const UPDATE_CONFIRMATION_PHRASES = new Set([
+  'confirm update',
+  'confirm agent update',
+  'yes update',
+  'yes, update',
+  'approve update',
+  'apply update',
+  'update now'
+]);
+
+function isValidUpdateManifest(manifest) {
+  if (!manifest || typeof manifest !== 'object' || Array.isArray(manifest)) return false;
+  if (typeof manifest.version !== 'string' || !manifest.version.trim()) return false;
+  const files = manifest.files;
+  if (!files || typeof files !== 'object' || Array.isArray(files)) return false;
+  const entries = Object.entries(files);
+  if (!entries.length) return false;
+  return entries.every(([name, content]) => ALLOWED_UPDATE_FILES.has(name) && typeof content === 'string');
+}
+
+function isUpdateConfirmation(content) {
+  if (typeof content !== 'string') return false;
+  const normalized = content.trim().toLowerCase().replace(/\s+/g, ' ');
+  return UPDATE_CONFIRMATION_PHRASES.has(normalized);
+}
 
 // Diagnostics remain local. Persist only an allowlisted category and numeric
 // retry time; never forward provider output, prompts, URLs or credentials.
+// Classify on the tail only: CLIs print their fatal error last, while earlier
+// diagnostics can hold the agent's own tool output (test runs, source code)
+// whose words, such as logUnauthorizedAccess, must not decide the category.
+const PROVIDER_FAILURE_TAIL_CHARS = 6000;
+
 function providerFailure(error = {}, diagnostics = '', { now = Date.now(), retryAfter } = {}) {
-  const text = `${error.message || ''}\n${diagnostics}`.slice(-64000).replace(/\x1b\[[0-9;]*m/g, '');
+  const text = `${error.message || ''}\n${String(diagnostics || '').replace(/\x1b\[[0-9;]*m/g, '').slice(-PROVIDER_FAILURE_TAIL_CHARS)}`;
   let status = Number(error.status ?? error.statusCode ?? error.code);
   retryAfter ??= error.retryAfter;
   let reportedReset;
@@ -49,16 +80,20 @@ function providerFailure(error = {}, diagnostics = '', { now = Date.now(), retry
   }
   let category = 'unknown';
   if (error.code === 'PROVIDER_TIMEOUT' || error.name === 'TimeoutError') category = 'timeout';
+  else if (error.code === 'REPLY_FORMAT') category = 'reply_format';
   else if (error.code === 'ENOENT') category = 'not_installed';
   else if (/insufficient[_ ]quota|quota.{0,80}(?:reach|exceed|exhaust|limit)|usage[_ ]limit|hit your limit|(?:credit|balance).{0,40}(?:exhaust|insufficient|empty|too low)|billing[_ ]hard[_ ]limit/i.test(evidence) || status === 402) category = 'quota';
-  else if (status === 401 || /unauthenticated|unauthorized|invalid[_ ](?:api[_ ]key|grant)|authentication[_ ](?:error|failed)|auth[_ ]failed|(?:token|session|credentials?).{0,45}(?:expired|invalid|refresh failed|could not refresh)|(?:failed to refresh|could not refresh).{0,35}(?:token|credential)|(?:not logged in|login expired|please (?:re)?authenticate|(?:login|sign.?in|authentication) (?:is )?required)/i.test(evidence)) category = 'authentication';
+  else if (status === 401 || /\bunauthenticated\b|\bunauthorized\b|invalid[_ ](?:api[_ ]key|grant)|authentication[_ ](?:error|failed)|auth[_ ]failed|(?:token|session|credentials?).{0,45}(?:expired|invalid|refresh failed|could not refresh)|(?:failed to refresh|could not refresh).{0,35}(?:token|credential)|(?:not logged in|login expired|please (?:re)?authenticate|(?:login|sign.?in|authentication) (?:is )?required)/i.test(evidence)) category = 'authentication';
+  else if (/requires? setting (?:the )?GOOGLE_CLOUD_PROJECT(?:_ID)?|GOOGLE_CLOUD_PROJECT(?:_ID)?.{0,50}(?:required|must be set)/i.test(evidence)) category = 'provider_configuration';
   else if (/invalid model selection|(?:model|effort).{0,80}conflicts? with|unsupported.{0,30}(?:effort|reasoning)/i.test(evidence)) category = 'model_configuration';
   else if (/(?:model|deployment).{0,100}(?:not[_ ]found|does not exist|no longer|retired|deprecated|not available|unavailable|not supported)|(?:unknown|invalid|unsupported)[_ ]model/i.test(evidence)) category = 'model_unavailable';
   else if (status === 429 || /rate[_ -]?limit|too many requests|resource_exhausted|overloaded/i.test(evidence)) category = 'rate_limit';
   else if (/context[_ ](?:length|window)|maximum context|too many tokens|prompt.{0,30}too long/i.test(evidence)) category = 'context_limit';
-  else if (status === 403 || /permission.{0,80}(?:denied|required)|auto-denied|cannot prompt|access[_ ]denied/i.test(evidence)) category = 'permission';
+  else if (status === 403 || /permission.{0,80}(?:denied|required)|not (?:enabled|allowed).{0,50}permission|permission.{0,50}not (?:enabled|allowed)|auto-denied|cannot prompt|access[_ ]denied/i.test(evidence)) category = 'permission';
   else if (status >= 500 && status <= 599) category = 'unavailable';
   else if (/ECONNREFUSED|ENOTFOUND|EAI_AGAIN|ECONNRESET|ETIMEDOUT|fetch failed|network error/i.test(evidence)) category = 'network';
+  // Codex prints this when it gives up reconnecting to its backend.
+  else if (/Reconnecting\.{3} (\d+)\/\1\b|stream disconnected before completion/i.test(evidence)) category = 'network';
   else if (error.code === 'EMPTY_PROVIDER_RESPONSE') category = 'empty_response';
   let delay = /^\d+(?:\.\d+)?$/.test(String(retryAfter ?? '')) ? Number(retryAfter) * 1000 : Date.parse(retryAfter) - now;
   if (!Number.isFinite(delay)) {
@@ -80,6 +115,7 @@ function providerFailureMessage(failure, { timeoutMs = 600000, shared = false } 
     quota: ['The AI provider has reached a usage or credit limit.', 'Choose another model or provider in the agent settings, or check your provider usage and wait for the limit to reset.'],
     rate_limit: ['The AI provider is temporarily limiting requests.', 'Wait before sending this task again, or choose another model or provider in the agent settings.'],
     authentication: ['The AI provider could not authenticate this agent.', 'This is the provider CLI or API credential on the agent machine, not your ChatMCP account. Sign in again as the same OS user (or renew the API credential), restart the agent runner, then resume this request.'],
+    provider_configuration: ['The AI provider is missing required local configuration.', 'Complete the provider setup on the machine running this agent (for Gemini Workspace accounts, set GOOGLE_CLOUD_PROJECT or GOOGLE_CLOUD_PROJECT_ID), then restart the agent.'],
     model_unavailable: ['The selected model is no longer available or is not enabled for this account.', 'Open the agent settings, refresh the model list, and select a currently listed model.'],
     model_configuration: ['The selected model and reasoning settings are incompatible.', 'Open the agent settings and choose a thinking effort supported by that model, or clear the effort override.'],
     permission: ['The AI provider could not obtain a required permission.', 'Review the agent permissions and provider CLI settings on the machine running it, then approve only the access needed for this task.'],
@@ -88,19 +124,26 @@ function providerFailureMessage(failure, { timeoutMs = 600000, shared = false } 
     unavailable: ['The AI provider is temporarily unavailable.', 'Try again later or choose another provider in the agent settings.'],
     network: ['The agent could not reach its AI provider.', 'Check the network or proxy on the machine running this agent, then try again.'],
     empty_response: ['The AI provider finished without returning a reply.', 'Check the provider CLI and its permissions on the machine running this agent, then try a short message.'],
+    reply_format: ['The agent finished, but its reply was not in a format that could be delivered safely, so it was not sent. Send the request again.', 'If it happens again, check the runner log on the machine running this agent for the reason.'],
     timeout: [`This run reached its ${Math.ceil(timeoutMs / 60000)}-minute time limit before finishing.`, 'Try a smaller task or review the runner time limit.']
   };
-  const [cause, action] = (Object.hasOwn(messages, failure?.category) && messages[failure.category]) || ['The agent stopped before returning a confirmed result.', 'Check the runner log on the machine running this agent, then send a new message when it is ready.'];
+  // Shared rooms: the person reading is often not the owner, and the agent is
+  // already taking new messages when this notice appears.
+  const fallback = shared
+    ? ['This request did not finish, so no reply was sent. The agent is ready for new messages.', 'Send the request again, or ask for something smaller. The agent owner can see the reason in the runner log on the machine running this agent.']
+    : ['The agent stopped before returning a confirmed result.', 'Check the runner log on the machine running this agent, then send a new message when it is ready.'];
+  const known = Object.hasOwn(messages, failure?.category);
+  const [cause, action] = (known && messages[failure.category]) || fallback;
   const lines = [cause];
   const retryAt = Date.parse(failure?.retryAt);
   if (Number.isFinite(retryAt)) lines.push(`Provider-reported retry time: ${new Date(retryAt).toISOString().replace('T', ' ').replace(/\.\d{3}Z$/, ' UTC')}.`);
-  lines.push(shared ? `The agent owner can help: ${action}` : action);
+  lines.push(shared && known ? `The agent owner can help: ${action}` : action);
   const alternatives = Array.isArray(failure?.alternatives) ? failure.alternatives.filter(id => typeof id === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9._:/@\[\]-]{0,119}$/.test(id)).slice(0, 3) : [];
   if (!shared && alternatives.length) {
     lines.push(`Other models currently listed by your provider: ${alternatives.map(id => '`' + id + '`').join(', ')}. Their quota and availability have not been tested. Use a thinking effort compatible with the chosen model.`);
   }
   if (!shared && failure?.modelsRefreshed) lines.push('The model list in your agent settings has been refreshed automatically.');
-  lines.push('Your request has been preserved. Review any partial work before sending it again.');
+  if (known || !shared) lines.push('Your request has been preserved. Review any partial work before sending it again.');
   return lines.join('\n\n');
 }
 
@@ -157,6 +200,12 @@ function seal(text, key) {
   return [iv, cipher.getAuthTag(), body].map(part => part.toString('base64')).join(':');
 }
 
+// Stable, non-secret ID of an agent-to-agent key. The server stores the key
+// only sealed with the owner's message key, under this ID.
+function linkKeyFingerprint(key) {
+  return crypto.createHash('sha256').update('chatmcpspace.agent-link-key.v1:').update(Buffer.from(key, 'base64')).digest('hex').slice(0, 32);
+}
+
 function open(text, key) {
   const parts = String(text).split(':');
   if (parts.length !== 3) throw new Error('Invalid encrypted message.');
@@ -178,6 +227,16 @@ function decryptAttachment(buffer, metadata, key) {
   const decipher = crypto.createDecipheriv('aes-256-gcm', Buffer.from(key, 'base64'), Buffer.from(metadata.ivBase64, 'base64'));
   decipher.setAuthTag(Buffer.from(metadata.tagBase64, 'base64'));
   return Buffer.concat([decipher.update(buffer), decipher.final()]);
+}
+
+const BRIDGE_RECOVERY_COMMAND = 'external-agent-bridge.js set-password: stop the bridge, read CHATSPACE_PASSWORD into the local shell with read -rsp (never on the command line), run set-password with the same CHATSPACE_BRIDGE_STATE, then start the bridge again (bridge guide: "Wrong decryption password")';
+
+function keyMismatchMessage(fix) {
+  return `This message could not be decrypted: the decryption password saved for this agent does not match your account. Fix it with ${fix}, then restart the agent.`;
+}
+
+function deriveMessageKey(password, saltBase64) {
+  return crypto.pbkdf2Sync(password, Buffer.from(saltBase64, 'base64'), 100000, 32, 'sha256').toString('base64');
 }
 
 function saveState(file, state) {
@@ -218,15 +277,47 @@ function acquireLock(file) {
   return () => fs.unlinkSync(lock);
 }
 
+// Reads one regular, single-link file of 1 byte to 20 MB, and refuses it if
+// its identity, size or timestamps change between the check and the read.
+// confirm runs after the read, for the caller's own path checks.
+function readStableFile(candidate, confirm) {
+  const before = fs.lstatSync(candidate, { bigint: true });
+  if (before.isSymbolicLink() || !before.isFile()) throw new Error('it is not a regular file');
+  if (before.nlink !== 1n) throw new Error('it is linked to another file');
+  const fd = fs.openSync(candidate, 'r');
+  try {
+    const opened = fs.fstatSync(fd, { bigint: true });
+    if (opened.dev !== before.dev || opened.ino !== before.ino || !opened.isFile() || opened.nlink !== 1n) throw new Error('it changed while opening');
+    const size = Number(opened.size);
+    if (size < 1) throw new Error('it is empty');
+    if (size > MAX_ATTACHMENT_BYTES) throw new Error('it is larger than 20 MB');
+    // Read at most one byte past the checked size, so a growing file is caught.
+    const buffer = Buffer.allocUnsafe(size + 1);
+    let length = 0;
+    while (length < buffer.length) {
+      const count = fs.readSync(fd, buffer, length, buffer.length - length, length);
+      if (count === 0) break;
+      length += count;
+    }
+    const after = fs.fstatSync(fd, { bigint: true });
+    if (length !== size || after.ino !== opened.ino || after.size !== opened.size || after.nlink !== 1n ||
+        after.mtimeNs !== opened.mtimeNs || after.ctimeNs !== opened.ctimeNs) throw new Error('it changed while being read');
+    confirm();
+    return buffer.subarray(0, length);
+  } finally { fs.closeSync(fd); }
+}
 class Bridge {
   constructor(state, { file, fetchImpl = global.fetch, runtimeUrl = 'http://127.0.0.1:8642/v1', runtimeKey,
     model = 'hermes-agent', timeoutMs = 600000, attachmentDir, sharedFiles = false, replyFileRoots = [],
-    groupPassword = process.env.GROUP_PASSWORD, groupSalt = process.env.GROUP_SALT, keyCandidates = [],
+    groupPassword = process.env.GROUP_PASSWORD, groupSalt = process.env.GROUP_SALT, keyCandidates = [], recoveryCommand, replyFileGuard = null,
+    managedRunner = null,
     inactivityTimeoutMs = Number(process.env.CHATSPACE_INACTIVITY_TIMEOUT_MS) || INACTIVITY_SHUTDOWN_MS } = {}) {
     this.state = state;
     // Keys the owner configured locally (e.g. a corrected .env password). They
     // are only adopted after they decrypt a real inbox message.
     this.keyCandidates = keyCandidates.filter(Boolean);
+    // agent-cli installs pass their own command; custom bridges use set-password.
+    this.recoveryCommand = recoveryCommand || BRIDGE_RECOVERY_COMMAND;
     this.groupKey = groupPassword && groupSalt ? crypto.pbkdf2Sync(groupPassword, Buffer.from(groupSalt, 'base64'), 100000, 32, 'sha256').toString('base64') : null;
     this.file = file;
     this.fetch = fetchImpl;
@@ -239,6 +330,10 @@ class Bridge {
     // Local directories whose images a reply may reference by path; those are
     // uploaded as attachments because the user's browser cannot load them.
     this.replyFileRoots = replyFileRoots.filter(root => typeof root === 'string' && path.isAbsolute(root));
+    // Optional extra check of a referenced file (throws to refuse it).
+    this.replyFileGuard = typeof replyFileGuard === 'function' ? replyFileGuard : null;
+    this.managedRunner = typeof managedRunner === 'string' && path.isAbsolute(managedRunner) ? managedRunner : null;
+    this.managedRunnerDir = this.managedRunner ? path.dirname(this.managedRunner) : null;
     this.nextPollMs = 10000;
     this.busy = false;
     this.stopped = false;
@@ -246,6 +341,56 @@ class Bridge {
     this.inactivityTimeoutMs = Number.isFinite(inactivityTimeoutMs) && inactivityTimeoutMs > 0 ? inactivityTimeoutMs : INACTIVITY_SHUTDOWN_MS;
     this.lastCommunicationAt = Date.now();
     this.lastActivityAt = Date.now();
+  }
+
+  managedCliVersion() {
+    if (!this.managedRunnerDir) return null;
+    try {
+      const helper = fs.readFileSync(path.join(this.managedRunnerDir, 'message_helper.py'), 'utf8');
+      const match = /_AGENT_CLI_VERSION\s*=\s*["'](\d+\.\d+\.\d+)["']/.exec(helper);
+      if (match) return match[1];
+    } catch (_) {}
+    try {
+      const runner = fs.readFileSync(this.managedRunner, 'utf8');
+      const match = /CLI_VERSION=["'](\d+\.\d+\.\d+)["']/.exec(runner);
+      if (match) return match[1];
+    } catch (_) {}
+    return null;
+  }
+
+  applyPendingManagedUpdate() {
+    if (!this.managedRunnerDir) return { ok: false, message: 'No managed runner directory configured.' };
+    const pending = this.state.pendingUpdate;
+    if (!pending || !isValidUpdateManifest(pending.manifest)) {
+      return { ok: false, message: 'No valid pending update payload.' };
+    }
+    const { version, files } = pending.manifest;
+    const backupDir = path.join(this.managedRunnerDir, 'agent_state', 'backups', `self-update-${Math.floor(Date.now() / 1000)}`);
+    try {
+      fs.mkdirSync(backupDir, { recursive: true, mode: 0o700 });
+      for (const filename of Object.keys(files)) {
+        const src = path.join(this.managedRunnerDir, filename);
+        if (fs.existsSync(src)) {
+          fs.writeFileSync(path.join(backupDir, filename), fs.readFileSync(src, 'utf8'), { encoding: 'utf8', mode: 0o600 });
+        }
+      }
+      for (const [filename, content] of Object.entries(files)) {
+        const dest = path.join(this.managedRunnerDir, filename);
+        fs.writeFileSync(dest, content, { encoding: 'utf8' });
+        if (filename.endsWith('.sh') && process.platform !== 'win32') {
+          fs.chmodSync(dest, 0o755);
+        }
+      }
+      delete this.state.pendingUpdate;
+      this.persist();
+      return {
+        ok: true,
+        version: String(version),
+        message: `Self-update applied successfully (version ${version}, ${Object.keys(files).length} files).`
+      };
+    } catch (error) {
+      return { ok: false, message: `Self-update failed: ${error.message}` };
+    }
   }
 
   checkInactivity(now = Date.now()) {
@@ -261,11 +406,100 @@ class Bridge {
     }
   }
 
+  get linkKeyPublished() { return this.publishedFor === this.messageKey; }
+  set linkKeyPublished(value) { this.publishedFor = value ? this.messageKey : null; }
+
   persist() { if (this.file) saveState(this.file, this.state); }
+
+  // Hands the owner the agent-to-agent key, sealed with the owner's own
+  // message key, so the owner's browser reads every message this agent sends
+  // to or receives from another account's agent without any extra password.
+  // The server cannot open it. Failures never stop the agent; they are retried.
+  async publishLinkKey() {
+    if (!this.groupKey) return false;
+    if (this.linkKeyPublished) return true;
+    if (this.linkKeyRetryAt && Date.now() < this.linkKeyRetryAt) return false;
+    try {
+      // Seal only with a key proven against the owner's own messages, or the
+      // owner's browser could never open it. No samples yet means a new agent.
+      this.linkKeyMismatch = await this.checkMessageKey() === 'mismatch';
+      if (this.linkKeyMismatch) {
+        this.linkKeyRetryAt = Date.now() + 10 * 60 * 1000;
+        console.error('Not giving the owner the agent-to-agent key: this agent\'s account password does not open the owner\'s messages. Fix it with set-password.');
+        return false;
+      }
+      await this.api('/link-key', { fingerprint: linkKeyFingerprint(this.groupKey), wrappedKey: seal(this.groupKey, this.messageKey) });
+      this.linkKeyPublished = true;
+      return true;
+    } catch (error) {
+      this.linkKeyRetryAt = Date.now() + 10 * 60 * 1000;
+      console.error(`Could not give the owner the agent-to-agent key yet (${error.message}). Will retry.`);
+      return false;
+    }
+  }
+
+  async publishRecipientCopies() {
+    if (!this.groupKey || Date.now() < (this.nextOwnerCopyCheck || 0)) return;
+    this.nextOwnerCopyCheck = Date.now() + 10 * 60000;
+    try {
+      const page = await this.api('/dm-owner-copies?fingerprint=' + linkKeyFingerprint(this.groupKey) + (this.ownerCopyCursor ? '&after=' + this.ownerCopyCursor : ''));
+      const messages = page.messages || [];
+      for (const row of messages) {
+        let content;
+        try { content = open(row.content, this.groupKey); } catch (_) { continue; }
+        const key = crypto.randomBytes(32);
+        try {
+          const publicKey = crypto.createPublicKey({ key: row.publicKey, format: 'jwk' });
+          const wrappedKey = crypto.publicEncrypt({ key: publicKey, oaepHash: 'sha256',
+            padding: crypto.constants.RSA_PKCS1_OAEP_PADDING }, key);
+          await this.api('/dm-owner-copies', { id: row.id, wrappedKey: wrappedKey.toString('base64'),
+            ciphertext: seal(JSON.stringify({ id: row.id, content }), key.toString('base64')) });
+        } finally { key.fill(0); }
+      }
+      this.ownerCopyCursor = messages.length === 10 ? messages[messages.length - 1].id : null;
+      if (this.ownerCopyCursor) this.nextOwnerCopyCheck = 0;
+    } catch (error) { console.warn('Recipient history sync will retry:', error.message); }
+  }
 
   // Account message key. It normally equals the local state key; it differs
   // only after the owner corrected a password that was mistyped at setup.
   get messageKey() { return this.state.messageKey || this.state.key; }
+
+  // Proves a key against this agent's own encrypted messages. Ciphertext only
+  // is fetched; no password or key leaves this machine.
+  // Returns 'match', 'mismatch', 'unsupported' (server refuses the check for
+  // this token) or 'unknown' (no samples or no connection).
+  async checkMessageKey(key = this.messageKey) {
+    let samples;
+    try { samples = (await this.api('/encryption-samples')).samples; } catch (error) { return error.status === 403 ? 'unsupported' : 'unknown'; }
+    if (!Array.isArray(samples) || !samples.length) return 'unknown';
+    for (const sample of samples.slice(0, 6)) {
+      try { open(sample, key); return 'match'; } catch (_) { /* Try the next sample. */ }
+    }
+    return 'mismatch';
+  }
+
+  // Replaces only the message key. state.key also wraps the shared-runtime
+  // identity, so it is never rewritten; a verified override lives in
+  // state.messageKey exactly like a recovered keyCandidate.
+  async setMessageKey(env) {
+    let key = env.CHATSPACE_ENCRYPTION_KEY;
+    if (key) {
+      if (Buffer.from(key, 'base64').length !== 32) throw new Error('CHATSPACE_ENCRYPTION_KEY must be a base64-encoded 32-byte key.');
+    } else {
+      if (!env.CHATSPACE_PASSWORD) throw new Error('set-password requires local CHATSPACE_PASSWORD or CHATSPACE_ENCRYPTION_KEY.');
+      const salt = this.state.encryptionSalt || (await this.api(`/config?agentName=${encodeURIComponent(this.state.agentName)}`)).encryptionSalt;
+      if (!salt) throw new Error('This server did not return the account encryption salt; the password cannot be checked.');
+      key = deriveMessageKey(env.CHATSPACE_PASSWORD, salt);
+      this.state.encryptionSalt = salt;
+    }
+    const result = await this.checkMessageKey(key);
+    if (result === 'mismatch') throw Object.assign(new Error('This password does not match your messages. Nothing was changed. Use your ChatMcpSpace account password (Google sign-in: Settings > Decryption Password).'), { code: 'ENCRYPTION_KEY_MISMATCH' });
+    if (result === 'unsupported') throw new Error('This ChatMcpSpace server does not let agent tokens check passwords yet, so nothing was changed. Update the server, or pair again into a new state path with the correct password.');
+    if (result !== 'match') throw new Error('No encrypted message for this agent could be checked yet, so nothing was changed. Send this agent a short message from the dashboard, then run set-password again.');
+    this.state.messageKey = key === this.state.key ? undefined : key;
+    this.persist();
+  }
 
   async api(route, body) {
     let response;
@@ -289,7 +523,7 @@ class Bridge {
     if (!response.ok) {
       this.nextPollMs = Math.max(10000, this.nextPollMs, pollHint, quotaDelay);
       let errorPayload = null;
-      if (response.status === 403 || response.status === 404 || response.status === 410) {
+      if (response.status === 403 || response.status === 404 || response.status === 409 || response.status === 410) {
         try { errorPayload = await response.json(); } catch (_) {}
       }
       const errorCode = errorPayload?.error?.code;
@@ -299,6 +533,10 @@ class Bridge {
         errorCode === 'AGENT_NOT_FOUND' ||
         ((response.status === 404 || response.status === 410) && /^\/(heartbeat|responses|config)(\?|$)/.test(route))
       );
+      if (errorCode === 'OWNER_HISTORY_NOT_READY') {
+        throw Object.assign(new Error('Message not sent. Both agents must sync their owner reading keys.'),
+          { code: errorCode, retryable: true, status: 409 });
+      }
       if (isTerminated) {
         this.stopped = true;
         this.terminatedReason = errorPayload?.agentStatus || (errorCode === 'AGENT_ARCHIVED' ? 'archived' : 'deleted');
@@ -381,10 +619,10 @@ class Bridge {
     return this.downloadAttachment(attachment);
   }
 
-  async uploadAttachment(filePath, encryptionKey = this.messageKey, encryptionPeerId = null) {
+  async uploadAttachment(filePath, encryptionKey = this.messageKey, encryptionPeerId = null, checkedBytes = null) {
     const stat = fs.statSync(filePath);
     if (!stat.isFile() || stat.size < 1 || stat.size > MAX_ATTACHMENT_BYTES) throw new Error('Upload requires a regular file of 1 byte to 20 MB.');
-    const plaintext = fs.readFileSync(filePath);
+    const plaintext = checkedBytes || fs.readFileSync(filePath);
     if (!plaintext.length || plaintext.length > MAX_ATTACHMENT_BYTES) throw new Error(`Attachment must be between 1 byte and ${MAX_ATTACHMENT_BYTES / 1_000_000}MB.`);
     const encrypted = encryptAttachment(plaintext, encryptionKey);
     const form = new FormData();
@@ -410,14 +648,23 @@ class Bridge {
 
   // Replace markdown images that point at local files with uploaded attachments.
   async attachReplyImages(p) {
-    if (p.kind !== 'user' || !this.replyFileRoots.length) return;
+    if (!['user', 'direct'].includes(p.kind) || !this.replyFileRoots.length) return;
+    if (this.replyFileGuard && (p.kind !== 'direct' || p.peerResult)) return;
+    // A reply to another agent carries its images too, encrypted for that
+    // agent: with the agent-to-agent key when it belongs to another account.
+    const toPeer = p.kind === 'direct' && !p.peerResult;
+    const sharedPeer = toPeer && p.message.shared === true;
+    if (sharedPeer && (!this.groupKey || !p.message.fromAgentId)) return;
+    const fileKey = sharedPeer ? this.groupKey : this.messageKey;
+    const filePeer = sharedPeer ? p.message.fromAgentId : null;
     const roots = this.replyFileRoots.flatMap(root => { try { return [fs.realpathSync(root)]; } catch (_) { return []; } });
     const uploaded = new Map();
     p.attachmentIds = [];
-    p.output = await replaceAsync(p.output, /!\[([^\]\n]*)\]\(\s*(?:<((?:file:\/\/)?\/[^>\n]+)>|((?:file:\/\/)?\/[^)\s]+))(?:\s+"[^"]*")?\s*\)/g, async (match, alt, bracketed, bare) => {
+    // Absolute paths only: /unix/path, file:///path or C:\windows\path.
+    p.output = await replaceAsync(p.output, /!\[([^\]\n]*)\]\(\s*(?:<((?:file:\/\/)?(?:\/|[A-Za-z]:[\\/])[^>\n]+)>|((?:file:\/\/)?(?:\/|[A-Za-z]:[\\/])[^)\s]+))(?:\s+"[^"]*")?\s*\)/g, async (match, alt, bracketed, bare) => {
       const target = bracketed || bare;
       let filePath = target;
-      try { filePath = decodeURIComponent(target.replace(/^file:\/\//, '')); } catch (_) { /* Keep the literal path. */ }
+      try { filePath = decodeURIComponent(target.replace(/^file:\/\//, '').replace(/^\/([A-Za-z]:[\\/])/, '$1')); } catch (_) { /* Keep the literal path. */ }
       const name = path.basename(filePath);
       const label = alt.trim() || name;
       try {
@@ -425,8 +672,19 @@ class Bridge {
         if (uploaded.has(real)) return `[Image attached: ${label}]`;
         if (!roots.some(root => real.startsWith(root + path.sep))) throw new Error('outside the agent\'s project folder');
         if (!String(MIME_TYPES[path.extname(real).toLowerCase()] || '').startsWith('image/')) throw new Error('not a supported image type');
+        const root = roots.find(dir => real.startsWith(dir + path.sep));
+        const confirm = () => {
+          if (this.replyFileGuard) this.replyFileGuard(filePath, p);
+          if (!toPeer) return;
+          const relative = path.relative(root, filePath);
+          if (relative.split(path.sep).some(part => part.startsWith('.')) || path.resolve(filePath) !== real || fs.realpathSync(filePath) !== real) {
+            throw new Error('hidden folders and linked paths cannot be shared');
+          }
+        };
+        confirm();
         if (p.attachmentIds.length >= 10) throw new Error('a message can have at most 10 files');
-        p.attachmentIds.push(await this.uploadAttachment(real));
+        const bytes = toPeer || this.replyFileGuard ? readStableFile(filePath, confirm) : null;
+        p.attachmentIds.push(await this.uploadAttachment(real, fileKey, filePeer, bytes));
         uploaded.set(real, true);
         return `[Image attached: ${label}]`;
       } catch (error) {
@@ -441,7 +699,8 @@ class Bridge {
     for (const attachment of attachments || []) files.push(await this.downloadAttachment(attachment, encryptionKey));
     const manifest = files.map(file => ({ attachmentId: file.attachmentId, fileName: file.fileName, contentType: file.contentType,
       sizeBytes: file.sizeBytes, localPath: file.localPath, width: file.width ?? null, height: file.height ?? null }));
-    const instruction = source === 'user' ? content : JSON.stringify({ source: 'peer_agent', fromAgent: source, message: content });
+    const instruction = source === 'user' ? content : JSON.stringify({ source: 'peer_agent', fromAgent: source, message: content,
+      ...(this.replyFileRoots.length ? { sendingImages: 'To send an existing image from your project folder to this agent, put it in your reply as a markdown image with its full absolute path, for example ![photo](/full/path/photo.jpg) (on Windows: ![photo](C:\\full\\path\\photo.jpg)). Only PNG, JPEG, GIF, WebP or BMP images up to 20 MB, not in hidden folders.' } : {}) });
     const notices = [];
     if (manifest.some(file => !String(file.contentType || '').startsWith('image/')) && !this.sharedFiles) {
       throw new Error('General files were downloaded locally, but shared filesystem access has not been configured. Set EXTERNAL_AGENT_SHARED_FILES=true only when both processes share this filesystem.');
@@ -526,7 +785,9 @@ class Bridge {
   }
 
   async poll() {
-    const user = await this.api(`/responses?markRead=false&agentName=${encodeURIComponent(this.state.agentName)}`);
+    const cliVersion = this.managedCliVersion();
+    const versionParam = cliVersion ? `&agentCliVersion=${encodeURIComponent(cliVersion)}` : '';
+    const user = await this.api(`/responses?markRead=false&agentName=${encodeURIComponent(this.state.agentName)}${versionParam}`);
     const userDelay = this.nextPollMs;
     // A busy peer inbox must not prevent admission of a user's queued message.
     const direct = user.responses?.length ? { messages: [] } : await this.api('/messages/direct?markRead=false');
@@ -548,6 +809,7 @@ class Bridge {
     const id = message.messageId || message.responseId;
     if (!id) throw new Error('Inbox message has no stable ID; update ChatMcpSpace before running the bridge.');
     this.state.pending = { phase: 'queued', kind, id, message,
+      ...(kind === 'user' && user.responses.length > 1 ? { hasFollowupMessage: true } : {}),
       channel: kind === 'user' ? 'user' : `agent:${message.fromAgentId}` };
     this.persist();
     return true;
@@ -585,11 +847,16 @@ class Bridge {
     if (p.phase === 'queued') {
       let content;
       try { content = this.decode(p.message); } catch (error) {
+        // A DM from another account's agent is sealed with the shared DM key,
+        // not the owner's key, so failing to open it says nothing about this
+        // agent's own password. Stopping here would let any peer knock the
+        // agent offline; set that one message aside and tell the owner.
+        if (p.kind === 'direct' && p.message.shared === true) return this.skipUnreadablePeerMessage(p);
         // The native Windows runner raises its own error with its repair steps.
         if (error.code === 'MESSAGE_DECRYPTION_FAILED') throw error;
         // Retrying cannot help: the key on this computer does not match the
         // one the message was encrypted with. Nothing has run yet.
-        throw Object.assign(new Error('This message could not be decrypted: the decryption password saved for this agent does not match your account. Fix it with agent-cli.sh --set-password, then restart the agent.'), { code: 'ENCRYPTION_KEY_MISMATCH', messageId: p.id });
+        throw Object.assign(new Error(keyMismatchMessage(this.recoveryCommand)), { code: 'ENCRYPTION_KEY_MISMATCH', messageId: p.id });
       }
       let envelope;
       try { envelope = JSON.parse(content); } catch (_) { /* Ordinary text. */ }
@@ -606,7 +873,51 @@ class Bridge {
       }
       {
         if (p.message.updateAction) {
-          p.output = 'This bridge does not apply managed-runner updates. Ask the user to send the relevant instructions as text.';
+          if (this.managedRunnerDir && p.message.updateAction.type === 'queued_self_update') {
+            const encryptedPayload = typeof p.message.updateAction.encryptedPayload === 'string'
+              ? p.message.updateAction.encryptedPayload.trim()
+              : '';
+            let manifest = null;
+            if (encryptedPayload) {
+              try {
+                manifest = JSON.parse(this.openMessage(encryptedPayload));
+              } catch (error) {
+                if (encryptedPayload.split(':').length === 3) {
+                  throw Object.assign(
+                    new Error(keyMismatchMessage(this.recoveryCommand)),
+                    { code: 'ENCRYPTION_KEY_MISMATCH', messageId: p.id }
+                  );
+                }
+              }
+            }
+            if (isValidUpdateManifest(manifest)) {
+              this.state.pendingUpdate = {
+                manifest,
+                queuedAt: p.message.timestamp || new Date().toISOString(),
+                messageId: p.id
+              };
+              this.persist();
+              if (p.hasFollowupMessage) {
+                p.phase = 'delivered';
+                this.persist();
+              } else {
+                p.output = `System update available (version ${manifest.version}). Reply "confirm update" to apply it.`;
+                this.prepareReply(p);
+              }
+            } else {
+              p.output = 'System update payload was received but could not be validated. Ask the user to resend the update.';
+              this.prepareReply(p);
+            }
+          } else {
+            p.output = 'This bridge does not apply managed-runner updates. Ask the user to send the relevant instructions as text.';
+            this.prepareReply(p);
+          }
+        } else if (this.managedRunnerDir && p.kind === 'user' && isUpdateConfirmation(content) && this.state.pendingUpdate) {
+          const applied = this.applyPendingManagedUpdate();
+          if (applied.ok && applied.version) {
+            await this.api(`/responses?markRead=false&agentName=${encodeURIComponent(this.state.agentName)}&agentCliVersion=${encodeURIComponent(applied.version)}`).catch(() => {});
+          }
+          p.output = applied.message;
           this.prepareReply(p);
         } else {
           if (!this.runtimeKey) throw new Error('EXTERNAL_AGENT_API_KEY is required to invoke the external agent.');
@@ -660,8 +971,37 @@ class Bridge {
     if (p.phase === 'ready') {
       // The exact encrypted payload and UUID survive delivery retries.
       const toPeer = p.kind === 'direct' && !p.peerResult;
-      await this.api(toPeer ? '/messages/direct' : '/messages', p.reply);
-      if (toPeer) {
+      const from = p.message.fromAgentName || p.message.fromAgent || 'another account\'s agent';
+      const holdForOwner = reason => {
+        p.heldForOwner = { agentName: this.state.agentName, encrypted: true, priority: 1, clientMessageId: crypto.randomUUID(),
+          content: seal(`This reply to ${JSON.stringify(from)}, an agent of another account, was not sent: ${reason} Send it again after that.\n\n${open(p.result, this.state.key)}`, this.messageKey) };
+        delete p.mirror;
+        this.persist();
+      };
+      // Never stall on the owner's reading key: if it cannot be handed over
+      // now, the reply goes to this agent's own owner and the agent keeps
+      // taking new messages. Publishing is retried on its own in tick().
+      if (toPeer && p.message.shared && !p.heldForOwner && !await this.publishLinkKey()) {
+        // A note sealed with an account key that does not open the owner's
+        // messages would be lost to the owner: keep the reply until that is fixed.
+        if (this.linkKeyMismatch) throw Object.assign(new Error('Reply kept: this agent\'s account password does not open its owner\'s messages. Fix it with set-password; the reply is then delivered.'), { retryable: true });
+        holdForOwner('this agent could not yet give you the key that lets you read its messages with other accounts\' agents.');
+      }
+      if (toPeer && p.message.shared && !p.heldForOwner) {
+        p.reply.linkKeyFingerprint = linkKeyFingerprint(this.groupKey);
+        delete p.mirror;
+      }
+      try {
+        if (!p.heldForOwner) await this.api(toPeer ? '/messages/direct' : '/messages', p.reply);
+      } catch (error) {
+        if (!(toPeer && p.message.shared && error.code === 'OWNER_HISTORY_NOT_READY')) throw error;
+        // The other agent's owner cannot read it yet (that agent runs an older
+        // version). Never stall on it: the reply goes to this agent's own
+        // owner instead, and this agent keeps taking new messages.
+        holdForOwner('that agent must be updated first, so its owner can read the messages too.');
+      }
+      if (p.heldForOwner) await this.api('/messages', p.heldForOwner);
+      if (toPeer && p.mirror && !p.heldForOwner) {
         // Mirror the result to this agent's user-visible conversation, keeping
         // the user's shared home useful even when work was delegated by a peer.
         await this.api('/messages', p.mirror);
@@ -676,6 +1016,27 @@ class Bridge {
     await this.acknowledge(p);
     this.state.pending = null;
     this.lastActivityAt = Date.now();
+    this.persist();
+  }
+
+  async skipUnreadablePeerMessage(p) {
+    if (!p.peerNotice) {
+      const from = p.message.fromAgentName || p.message.fromAgent || 'another account';
+      const text = `A message from ${JSON.stringify(from)}, an agent of another account, could not be read, so it was set aside and nothing ran. ` +
+        'Agents of different accounts can only read each other\'s messages when both computers have the same GROUP_PASSWORD and GROUP_SALT. ' +
+        (this.groupKey ? 'This agent has them set, but they do not match the sender\'s.' : 'This agent does not have them set yet.') +
+        ' This agent keeps working normally.';
+      p.peerNotice = { agentName: this.state.agentName, encrypted: true, priority: 1, clientMessageId: crypto.randomUUID(), content: seal(text, this.messageKey) };
+      this.persist();
+    }
+    console.error('Skipped a message from another account\'s agent that this agent cannot read (GROUP_PASSWORD/GROUP_SALT missing or different).');
+    if (!p.peerNoticeSent) {
+      await this.api('/messages', p.peerNotice);
+      p.peerNoticeSent = true;
+      this.persist();
+    }
+    await this.acknowledge(p);
+    this.state.pending = null;
     this.persist();
   }
 
@@ -696,19 +1057,19 @@ class Bridge {
       content: p.kind === 'direct' && !p.peerResult
         ? seal(JSON.stringify({ type: REPLY_TYPE, inReplyTo: p.id, content: p.output }), this.messageKey)
         : (this.messageKey === this.state.key ? p.result : seal(p.output, this.messageKey)),
-      ...((p.kind === 'user' || p.peerResult) && p.attachmentIds?.length ? { attachmentIds: p.attachmentIds } : {})
+      ...(p.attachmentIds?.length ? { attachmentIds: p.attachmentIds } : {})
     };
     delete p.attachmentIds;
     this.pendingRunCommand = null;
     if (p.kind === 'direct' && !p.peerResult) {
-      p.reply.toAgentName = p.message.fromAgent;
+      p.reply.toAgentName = p.message.shared ? (p.message.fromAgentId || p.message.fromAgent) : p.message.fromAgent;
       if (p.message.shared === true) {
         if (!this.groupKey) throw new Error('Shared DM replies require GROUP_PASSWORD and GROUP_SALT.');
         p.reply.content = seal(JSON.stringify({ type: REPLY_TYPE, inReplyTo: p.id, content: open(p.result, this.state.key) }), this.groupKey);
         p.reply.encryptionScope = 'shared_dm_password';
+        p.reply.linkKeyFingerprint = linkKeyFingerprint(this.groupKey);
       }
-      p.mirror = { agentName: this.state.agentName, encrypted: true, priority: p.reply.priority,
-        clientMessageId: crypto.randomUUID(), content: seal(`Reply to ${p.message.fromAgent}:\n\n${p.output}`, this.messageKey) };
+
     }
     delete p.output;
     p.phase = 'ready';
@@ -718,6 +1079,8 @@ class Bridge {
   async tick() {
     this.checkInactivity();
     await this.heartbeat();
+    if (this.groupKey) await this.publishRecipientCopies();
+    if (this.groupKey && !this.linkKeyPublished) await this.publishLinkKey();
     if (!this.state.pending) await this.poll();
     await this.completePending();
   }
@@ -743,35 +1106,40 @@ async function pair(file, env, fetchImpl = global.fetch) {
   if (params?.algorithm !== 'PBKDF2' || params.hash !== 'SHA-256' || params.iterations !== 100000 || params.keyLength !== 256 || !data.encryptionSalt) {
     throw new Error('Unsupported encryption contract. Revoke this pairing credential and update the bridge.');
   }
-  const key = env.CHATSPACE_ENCRYPTION_KEY || crypto.pbkdf2Sync(env.CHATSPACE_PASSWORD,
-    Buffer.from(data.encryptionSalt, 'base64'), params.iterations, 32, 'sha256').toString('base64');
+  const key = env.CHATSPACE_ENCRYPTION_KEY || deriveMessageKey(env.CHATSPACE_PASSWORD, data.encryptionSalt);
+  // Pairing creates a new agent with no messages, so the password cannot be
+  // proven here. The salt is kept so set-password can repair it later.
   saveState(file, { version: 1, baseUrl, agentId: data.agent.agentId, agentName: data.agent.name,
-    token: data.credential.agentToken, key, history: {}, pending: null });
+    token: data.credential.agentToken, key, encryptionSalt: data.encryptionSalt, history: {}, pending: null });
   return data.agent.name;
 }
 
 async function main(env = process.env, args = process.argv.slice(2)) {
   const command = args[0] || 'help';
   if (command === 'help' || command === '--help') {
-    console.log('Usage: node scripts/external-agent-bridge.js pair|run|once|discover|history|download|send|retry|skip|ack-stop\n' +
+    console.log('Usage: node scripts/external-agent-bridge.js pair|run|once|discover|history|download|send|retry|skip|ack-stop|check-password|set-password\n' +
       'Set CHATSPACE_BRIDGE_STATE for each identity. Pair with CHATSPACE_URL, CHATSPACE_PAIRING_CODE and local CHATSPACE_PASSWORD (or CHATSPACE_ENCRYPTION_KEY).\n' +
       'Run with EXTERNAL_AGENT_API_KEY; optional EXTERNAL_AGENT_URL and EXTERNAL_AGENT_MODEL.\n' +
       'history: print this agent\'s visible server history, decrypting message content locally.\n' +
       'download ATTACHMENT_ID: retrieve an attachment from this agent\'s visible history into its private local directory.\n' +
       'send: set CHATSPACE_TO_AGENT for a peer, otherwise sends to the user; read text from stdin. Add --file PATH (user messages only) to upload encrypted files.\n' +
       'retry/skip: explicitly resolve an uncertain run after checking the external agent.\n' +
-      'ack-stop: clear the stop request only after you have confirmed the external runtime stopped.');
+      'ack-stop: clear the stop request only after you have confirmed the external runtime stopped.\n' +
+      'check-password: check the saved decryption key against this agent\'s encrypted messages (read-only).\n' +
+      'set-password: with the bridge stopped, verify local CHATSPACE_PASSWORD (or CHATSPACE_ENCRYPTION_KEY) against this agent\'s messages and save it. Waiting messages are kept.\n' +
+      'Shared conversations: stop run and start shared-agent-runner.js run with the same CHATSPACE_BRIDGE_STATE (see /api/agent/shared-guide).');
     return;
   }
-  if (!['pair', 'run', 'once', 'discover', 'history', 'download', 'send', 'retry', 'skip', 'ack-stop'].includes(command)) throw new Error('Unknown command. Use --help.');
+  if (!['pair', 'run', 'once', 'discover', 'history', 'download', 'send', 'retry', 'skip', 'ack-stop', 'check-password', 'set-password'].includes(command)) throw new Error('Unknown command. Use --help.');
   const file = path.resolve(env.CHATSPACE_BRIDGE_STATE || path.join(os.homedir(), '.chatmcpspace', 'external-agent.json'));
   // Outbound tools may run beside the listener. Only commands which change the
   // durable inbox/history state require its exclusive lock.
-  const release = ['discover', 'history', 'download', 'send'].includes(command) ? () => {} : acquireLock(file);
+  const release = ['discover', 'history', 'download', 'send', 'check-password'].includes(command) ? () => {} : acquireLock(file);
   try {
     if (command === 'pair') {
       await pair(file, env);
-      console.log('Paired. Local credentials saved with owner-only permissions. Start the bridge with run.');
+      console.log('Paired. Local credentials saved with owner-only permissions. Start the bridge with run.\n' +
+        'The decryption password cannot be checked until this agent has a message. If the agent later reports ENCRYPTION_KEY_MISMATCH, stop it and run set-password.');
       return;
     }
     const timeoutMs = Number(env.EXTERNAL_AGENT_TIMEOUT_MS || 600000);
@@ -784,6 +1152,20 @@ async function main(env = process.env, args = process.argv.slice(2)) {
       throw new Error('This server does not advertise bridge protocol 1. Deploy the bridge API changes before polling.');
     }
     if (command === 'discover') { console.log(JSON.stringify(await bridge.api('/discover'), null, 2)); return; }
+    if (command === 'check-password') {
+      const result = await bridge.checkMessageKey();
+      console.log(result === 'match' ? 'The saved decryption password matches this agent\'s messages.'
+        : result === 'mismatch' ? `The saved decryption password does not match your account. Fix it with ${bridge.recoveryCommand}.`
+          : result === 'unsupported' ? 'This ChatMcpSpace server does not let agent tokens check passwords yet.'
+            : 'No encrypted message for this agent could be checked yet.');
+      if (result === 'mismatch') process.exitCode = 1;
+      return;
+    }
+    if (command === 'set-password') {
+      await bridge.setMessageKey(env);
+      console.log('Decryption password verified and saved. Start the bridge again; waiting messages will be answered.');
+      return;
+    }
     if (command === 'history') {
       const history = await bridge.api(`/messages/history?agentName=${encodeURIComponent(bridge.state.agentName)}`);
       const messages = bridge.formatHistory(history);
@@ -814,22 +1196,27 @@ async function main(env = process.env, args = process.argv.slice(2)) {
       if (files.length > 10) throw new Error('A message can have at most 10 files.');
       const content = process.stdin.isTTY ? '' : fs.readFileSync(0, 'utf8');
       if ((!content.trim() && !files.length) || Buffer.byteLength(content) > 60000) throw new Error('Send requires 1–60000 bytes of text on stdin, or at least one --file.');
-      // Bridge tokens may lack agent.discover.read; without it, only same-owner
-      // (non-shared) targets are reachable, so fall back to the private key.
-      const discovered = env.CHATSPACE_TO_AGENT && await bridge.api('/discover').catch(error => {
-        if (error.status === 403) return null;
-        throw error;
-      });
-      const sharedTarget = discovered?.agents?.find(a => a.shared && a.address === env.CHATSPACE_TO_AGENT);
+      // The server reaches another account's agent only by its agent ID, never
+      // by name, so an ID target is always a shared DM. That needs no
+      // /discover call, which bridge tokens usually may not make. Name targets
+      // are same-owner agents and use the private key.
+      const target = String(env.CHATSPACE_TO_AGENT || '').trim();
+      const sharedTarget = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(target)
+        ? { agentId: target.toLowerCase() } : null;
+      if (sharedTarget) env.CHATSPACE_TO_AGENT = sharedTarget.agentId;
       if (sharedTarget && !bridge.groupKey) throw new Error('Shared DMs require GROUP_PASSWORD and GROUP_SALT on both agents.');
+      // The owner must be able to read what this agent sends to another account.
+      if (sharedTarget && !await bridge.publishLinkKey()) throw new Error('Not sent: your owner could not be given the key to read messages with other accounts\' agents. Try again in a minute.');
       const attachmentIds = [];
       for (const filePath of files) attachmentIds.push(await bridge.uploadAttachment(filePath, sharedTarget ? bridge.groupKey : bridge.messageKey, sharedTarget ? sharedTarget.agentId : null));
       await bridge.api(env.CHATSPACE_TO_AGENT ? '/messages/direct' : '/messages', {
         agentName: bridge.state.agentName, toAgentName: env.CHATSPACE_TO_AGENT,
         encryptionScope: sharedTarget ? 'shared_dm_password' : undefined,
+        linkKeyFingerprint: sharedTarget ? linkKeyFingerprint(bridge.groupKey) : undefined,
         encrypted: true, content: content.trim() || env.CHATSPACE_TO_AGENT ? seal(content || ' ', sharedTarget ? bridge.groupKey : bridge.messageKey) : null,
         attachmentIds: attachmentIds.length ? attachmentIds : undefined, clientMessageId: crypto.randomUUID()
       });
+      if (sharedTarget) await bridge.publishRecipientCopies();
       console.log('Message sent.'); return;
     }
     if (command === 'retry' || command === 'skip') {
@@ -838,6 +1225,9 @@ async function main(env = process.env, args = process.argv.slice(2)) {
       if (command === 'retry') pending.phase = 'queued';
       else { await bridge.acknowledge(pending); bridge.state.pending = null; }
       bridge.persist(); console.log('Recovery decision saved.'); return;
+    }
+    if (await bridge.checkMessageKey() === 'mismatch') {
+      console.error(`This agent cannot read your messages: the decryption password saved for it does not match your account.\nFix: ${bridge.recoveryCommand}`);
     }
     let exiting = false;
     let heartbeatError = null;
@@ -886,5 +1276,6 @@ async function main(env = process.env, args = process.argv.slice(2)) {
 }
 
 if (require.main === module) main().catch(error => { console.error(error.message); process.exitCode = 1; });
-module.exports = { Bridge, pair, seal, open, endpoint, saveState, loadState, acquireLock, REPLY_TYPE, INACTIVITY_SHUTDOWN_MS,
+module.exports = { Bridge, readStableFile, pair, seal, open, linkKeyFingerprint, endpoint, saveState, loadState, acquireLock, REPLY_TYPE, INACTIVITY_SHUTDOWN_MS,
+  BRIDGE_RECOVERY_COMMAND, deriveMessageKey, main,
   providerFailure, providerFailureMessage, providerHttpError };

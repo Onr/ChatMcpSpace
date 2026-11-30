@@ -336,8 +336,8 @@
     if (form.elements.expiresAt.value) body.expiresAt = new Date(form.elements.expiresAt.value).toISOString();
     if (form.elements.passwordEnabled.checked) {
       const password = form.elements.password.value;
-      if (!password || password.length < 12 || new TextEncoder().encode(password).length > 72) {
-        showError('Guest passwords must be 12–72 UTF-8 bytes.');
+      if (!password || password.length < 6 || new TextEncoder().encode(password).length > 72) {
+        showError('Guest passwords must be 6–72 characters.');
         return;
       }
       body.password = password;
@@ -401,8 +401,8 @@
 
   async function replaceSharePassword(detail, input, button) {
     const password = input.value;
-    if (password && (password.length < 12 || new TextEncoder().encode(password).length > 72)) {
-      return showError('Guest passwords must be 12–72 UTF-8 bytes.');
+    if (password && (password.length < 6 || new TextEncoder().encode(password).length > 72)) {
+      return showError('Guest passwords must be 6–72 characters.');
     }
     button.disabled = true;
     try {

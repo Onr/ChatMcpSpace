@@ -423,3 +423,13 @@ CREATE INDEX idx_email_logs_email_to ON email_logs(email_to);
 CREATE INDEX idx_email_logs_email_type ON email_logs(email_type);
 CREATE INDEX idx_email_logs_status ON email_logs(status);
 CREATE INDEX idx_email_logs_created_at ON email_logs(created_at DESC);
+
+-- Agent-to-agent keys sealed with the owner's message key (migration 073).
+CREATE TABLE IF NOT EXISTS agent_link_keys (
+  agent_id UUID NOT NULL REFERENCES agents(agent_id) ON DELETE CASCADE,
+  fingerprint VARCHAR(64) NOT NULL,
+  wrapped_key TEXT NOT NULL,
+  created_at TIMESTAMP NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMP NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (agent_id, fingerprint)
+);

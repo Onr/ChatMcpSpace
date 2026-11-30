@@ -8,6 +8,7 @@ const crypto = require('crypto');
 const { query } = require('../db/connection');
 const { generateEncryptionSalt } = require('../utils/encryptionHelper');
 const { isLocalAuthMode } = require('../utils/localMode');
+const { activateAccount } = require('./linkedAccounts');
 
 const SALT_ROUNDS = 12;
 
@@ -323,9 +324,8 @@ async function regenerateScriptToken(userId) {
 async function createSession(req, user) {
   return new Promise((resolve, reject) => {
     try {
-      // Set session data
-      req.session.userId = user.userId;
-      req.session.email = user.email;
+      // Keep the account being left as a linked account, then make this one active
+      activateAccount(req.session, { userId: user.userId, email: user.email });
       
       // Save the session
       req.session.save((err) => {

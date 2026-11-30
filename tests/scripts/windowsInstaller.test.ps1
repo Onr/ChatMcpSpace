@@ -65,6 +65,7 @@ function Test-Install([string]$Case, [bool]$BlockedProfile = $false, [bool]$Bloc
         'windows-cli.ps1' = 'param([string]$Command) Set-Content -LiteralPath (Join-Path $env:LOCALAPPDATA "created.txt") -Value $Command'
         'windows-agent-runner.js' = '// fixture runner'
         'external-agent-bridge.js' = '// fixture bridge'
+        'shared-runner.js' = '// fixture sharing bundle'
     }
     $script:Payloads[$ArchiveName] = 'official node archive fixture'
     $script:Hashes = @{}
@@ -218,7 +219,7 @@ function Test-Install([string]$Case, [bool]$BlockedProfile = $false, [bool]$Bloc
         $Remaining = Get-Content -LiteralPath $ProfilePath -Raw
         Assert-That (-not $Remaining.Contains('Jetspace Windows') -and $Remaining.Contains('# unrelated profile configuration')) "$Case removes only the old profile shortcut"
     }
-    foreach ($Name in @('windows-cli.ps1', 'windows-agent-runner.js', 'external-agent-bridge.js')) {
+    foreach ($Name in @('windows-cli.ps1', 'windows-agent-runner.js', 'external-agent-bridge.js', 'shared-runner.js')) {
         Assert-That ((Get-FileHash -LiteralPath (Join-Path $Root $Name)).Hash.ToLowerInvariant() -eq $script:Hashes[$Name]) "$Case verifies $Name"
     }
     $ExpectedDownloads = if ($NodeMode -eq 'current') { 0 } else { 1 }

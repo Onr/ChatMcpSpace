@@ -85,8 +85,8 @@ const { recordDirectUserInteraction } = require('../services/agentProactiveServi
 
 async function resolveRunOverrides(agentId, agentName, input) {
   if (input === undefined || input === null) return { valid: true, value: null };
-  const { allowedPermissions } = await loadAgentRuntimeState({ agentId, agentName });
-  return validateRunOverrides(input, allowedPermissions);
+  const { allowedPermissions, config } = await loadAgentRuntimeState({ agentId, agentName });
+  return validateRunOverrides(input, allowedPermissions, config);
 }
 
 const OPENCLAW_FEATURE_FLAG = process.env.FEATURE_OPENCLAW_EXTERNAL_BOTS !== 'false';
@@ -1896,6 +1896,7 @@ router.get('/messages/:agentId([0-9a-fA-F-]{36})', async (req, res) => {
           am.recipient_agent_id,
           sender.agent_name as sender_name,
           recipient.agent_name as recipient_name,
+          am.recipient_owner_copy, sender.user_id <> recipient.user_id as cross_account,
           (EXTRACT(EPOCH FROM am.created_at) * 1000000)::BIGINT as created_at_micro
         FROM agent_messages am
         JOIN agents sender ON am.sender_agent_id = sender.agent_id
@@ -1928,7 +1929,11 @@ router.get('/messages/:agentId([0-9a-fA-F-]{36})', async (req, res) => {
         timestamp: row.created_at.toISOString(),
         cursor: row.created_at_micro,
         hiddenFromAgent: false,
-        attachments: peerAttachments.get(row.agent_message_id) || []
+        // Agents of different accounts encrypt with their agent-to-agent key,
+        // which each owner's browser gets sealed from its own agent.
+        ...(!isSender && row.recipient_owner_copy ? { ownerCopy: row.recipient_owner_copy } : {}),
+        ...(row.cross_account ? { encryptionScope: 'shared_dm_password' } : {}),
+        attachments: (peerAttachments.get(row.agent_message_id) || []).map(file => ({ ...file, downloadUrl: `/api/user/attachments/${file.attachmentId}` }))
       };
     });
 
@@ -3045,6 +3050,29 @@ router.post('/attachments', uploadAttachment);
  */
 router.get('/attachments/:attachmentId', downloadAttachment);
 
+// Agent-to-agent keys the user's own agents sealed with the user's message
+// key. The browser opens them to read the agents' messages with other
+// accounts' agents. Members of a shared chat never get another owner's keys.
+router.get('/dm-owner-copies', async (req, res) => {
+  const ids = typeof req.query.ids === 'string' ? [...new Set(req.query.ids.split(','))] : [];
+  if (!ids.length || ids.length > 50 || !ids.every(isValidUUID)) return validationError(res, 'Invalid message IDs');
+  try {
+    const result = await query(`SELECT m.agent_message_id AS id, m.recipient_owner_copy AS "ownerCopy"
+      FROM agent_messages m JOIN agents a ON a.agent_id=m.recipient_agent_id
+      WHERE a.user_id=$1 AND m.agent_message_id=ANY($2::uuid[]) AND m.recipient_owner_copy IS NOT NULL`, [req.user.userId, ids]);
+    res.set('Cache-Control', 'no-store').json({ messages: result.rows });
+  } catch (error) { handleDatabaseError(res, error, 'refreshing encrypted owner copies'); }
+});
+
+router.get('/agent-link-keys', async (req, res) => {
+  try {
+    const keys = await require('../services/agentLinkKeyService').forOwner(req.user.userId);
+    res.set('Cache-Control', 'no-store').json({ keys });
+  } catch (error) {
+    handleDatabaseError(res, error, 'loading agent-to-agent keys');
+  }
+});
+
 /**
  * POST /api/user/feedback
  * Submit anonymous feedback (no user_id stored)
@@ -3737,7 +3765,7 @@ router.get('/agent-messages', async (req, res) => {
       SELECT 
         am.agent_message_id,
         am.sender_agent_id,
-        sender.agent_name as sender_name, sender.user_id as sender_owner, recipient.user_id as recipient_owner,
+        am.recipient_owner_copy, sender.agent_name as sender_name, sender.user_id as sender_owner, recipient.user_id as recipient_owner,
         am.recipient_agent_id,
         recipient.agent_name as recipient_name,
         am.content,
@@ -3754,8 +3782,9 @@ router.get('/agent-messages', async (req, res) => {
       ORDER BY am.created_at DESC
     `, [userId]);
 
-    // Account-private DMs stay scoped to this user. Cross-account metadata is
-    // included only for currently permitted peers, and never includes content.
+    // Account-private DMs stay scoped to this user. Cross-account DMs are
+    // included only for currently permitted peers. Their content stays
+    // encrypted with the agent-to-agent password, which only the owners hold.
     const peerCache = new Map();
     const visible = [];
     for (const row of result.rows) {
@@ -3763,7 +3792,7 @@ router.get('/agent-messages', async (req, res) => {
       const ownedId = row.sender_owner === userId ? row.sender_agent_id : row.recipient_agent_id;
       const otherId = row.sender_owner === userId ? row.recipient_agent_id : row.sender_agent_id;
       if (!peerCache.has(ownedId)) peerCache.set(ownedId, new Set((await require('../shared/a2aAccess').peers(userId, ownedId)).map(a => a.agent_id)));
-      if (peerCache.get(ownedId).has(otherId)) visible.push({...row, content: null});
+      if (peerCache.get(ownedId).has(otherId)) visible.push({...row, encryption_scope: 'shared_dm_password'});
     }
     result.rows = visible;
 
@@ -3805,6 +3834,8 @@ router.get('/agent-messages', async (req, res) => {
         recipientName: row.recipient_name,
         content: row.content,
         encrypted: row.encrypted === true,
+        ...(row.recipient_owner === userId && row.recipient_owner_copy ? { ownerCopy: row.recipient_owner_copy } : {}),
+        ...(row.encryption_scope ? { encryptionScope: row.encryption_scope } : {}),
         priority: row.priority,
         timestamp: row.created_at.toISOString(),
         delivery: directMessageDelivery(row.recipient_last_seen_at, row.read_at)

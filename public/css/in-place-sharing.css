@@ -204,3 +204,9 @@ body.dashboard-shared-chat #mainInteractiveSpace { display: none !important; }
   .in-place-share-panel { animation: none; }
   .in-place-share-panel button { transition: none; }
 }
+
+/* Owner-only "note for the agent" toggle beside Send. */
+.agent-only-toggle { display: inline-flex; align-items: center; gap: .3rem; min-height: 2rem; color: #94a3b8; border-color: #334155; background: #0f172acc; }
+.agent-only-toggle[hidden] { display: none; }
+.agent-only-toggle:hover { color: #fde68a; border-color: #fbbf2466; }
+.agent-only-toggle--on, .agent-only-toggle[aria-pressed="true"] { color: #fcd34d; border-color: #fbbf24aa; background: #fbbf2414; }

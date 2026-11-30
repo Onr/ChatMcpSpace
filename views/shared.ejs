@@ -7,9 +7,9 @@
   </header>
   <p id="sharedError" class="chat-alert" role="alert"></p>
   <form id="sharedUnlock" class="chat-unlock-card">
-    <span class="chat-large-icon" aria-hidden="true">◎</span><p class="chat-eyebrow">Your shared space</p><h2>Pick up the conversation</h2><p>Unlock your shared chats with your account encryption key.</p>
+    <span class="chat-large-icon" aria-hidden="true">◎</span><p class="chat-eyebrow">Your shared space</p><h2>Pick up the conversation</h2><p>Set up shared chats in this browser. A new sharing identity does not need your private-chat encryption key.</p>
     <label>Your name in shared chats <input name="displayName" maxlength="80" required autocomplete="name" placeholder="What should we call you?"></label>
-    <button class="chat-primary">Unlock shared chats</button><p class="chat-help">Open your private dashboard to unlock your account encryption first.</p>
+    <button class="chat-primary">Open shared chats</button><p class="chat-help">Your sharing identity is stored locally in this browser. If its site data is cleared, a manager may need to approve recovery for existing chats. No terminal is needed.</p>
   </form>
   <details class="chat-recovery"><summary>Recover shared encryption access</summary><p>If your account key changed, first try signing in with the correct key. Recovery replaces your shared identity and pauses access until another manager approves each chat. If you are the only member, restore your old key from backup.</p><button id="sharedRecover" type="button">Request key recovery</button></details>
   <div id="sharedWorkspace" class="chat-workspace" data-chat-workspace data-view="rooms" hidden>
@@ -63,3 +63,4 @@
 <script src="<%= assetUrl('/js/rich-rendering.js') %>"></script>
 <script src="<%= assetUrl('/js/sharing-ui.js') %>"></script>
 <script src="<%= assetUrl('/js/shared-chat.js') %>"></script>
+<script src="<%= assetUrl('/js/agent-key-recovery.js') %>"></script>

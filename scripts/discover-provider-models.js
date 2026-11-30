@@ -11,6 +11,70 @@ function command(file, args) {
     timeout: 15000, maxBuffer: 4 * 1024 * 1024, windowsHide: true
   }, (error, stdout) => error ? reject(error) : resolve(stdout)));
 }
+function parseSemver(text) {
+  const match = /(\d+)\.(\d+)\.(\d+)/.exec(String(text || ''));
+  return match ? [Number(match[1]), Number(match[2]), Number(match[3])] : [0, 0, 0];
+}
+function compareSemver(a, b) {
+  for (let i = 0; i < 3; i++) {
+    if ((a[i] || 0) !== (b[i] || 0)) return (a[i] || 0) - (b[i] || 0);
+  }
+  return 0;
+}
+async function resolveCodexBin(env = process.env, { home = env.HOME || os.homedir(), probeVersion } = {}) {
+  if (env.CODEX_BIN && fs.existsSync(env.CODEX_BIN)) return env.CODEX_BIN;
+  const raw = [];
+  const names = process.platform === 'win32' ? ['codex.cmd', 'codex.exe', 'codex'] : ['codex'];
+  for (const dir of String(env.PATH || '').split(path.delimiter).filter(Boolean)) {
+    for (const name of names) raw.push(path.join(dir, name));
+  }
+  if (home) {
+    raw.push(path.join(home, '.local', 'bin', 'codex'));
+    const releasesDir = path.join(home, '.codex', 'packages', 'standalone', 'releases');
+    if (fs.existsSync(releasesDir)) {
+      try {
+        for (const entry of fs.readdirSync(releasesDir).sort().reverse()) {
+          raw.push(path.join(releasesDir, entry, 'bin', 'codex'), path.join(releasesDir, entry, 'codex'));
+        }
+      } catch (_) {}
+    }
+    raw.push(path.join(home, '.npm-global', 'bin', 'codex'), path.join(home, '.cargo', 'bin', 'codex'));
+    const nvmDir = path.join(home, '.nvm', 'versions', 'node');
+    if (fs.existsSync(nvmDir)) {
+      try {
+        for (const entry of fs.readdirSync(nvmDir).sort().reverse()) {
+          raw.push(path.join(nvmDir, entry, 'bin', 'codex'));
+        }
+      } catch (_) {}
+    }
+  }
+  const seen = new Set();
+  const candidates = [];
+  for (const candidate of raw) {
+    try {
+      if (process.platform === 'win32' ? !fs.existsSync(candidate) : (fs.accessSync(candidate, fs.constants.X_OK), false)) continue;
+      const stat = fs.statSync(candidate);
+      if (!stat.isFile()) continue;
+      let real = path.resolve(candidate);
+      try { real = fs.realpathSync(candidate); } catch (_) {}
+      if (seen.has(real)) continue;
+      seen.add(real);
+      candidates.push(candidate);
+    } catch (_) {}
+  }
+  if (candidates.length === 0) return env.CODEX_BIN || 'codex';
+  if (candidates.length === 1) return candidates[0];
+  const probe = probeVersion || (bin => command(bin, ['--version']));
+  const scored = await Promise.all(candidates.map(async (candidate, index) => {
+    try {
+      return { candidate, index, version: parseSemver(await probe(candidate)) };
+    } catch (_) {
+      return { candidate, index, version: [0, 0, 0] };
+    }
+  }));
+  scored.sort((a, b) => compareSemver(b.version, a.version) || (a.index - b.index));
+  return scored[0].candidate;
+}
 function options(rows) {
   return (rows || []).map(row => ({
     value: row.slug || row.id || row.value || row.modelId,
@@ -94,7 +158,8 @@ function metadataSession(file, args, protocol, requests, resultOf) {
 }
 async function discover(provider) {
   if (provider === 'codex') {
-    const data = JSON.parse(await command(process.env.CODEX_BIN || 'codex', ['debug', 'models']));
+    const codexBin = await resolveCodexBin();
+    const data = JSON.parse(await command(codexBin, ['debug', 'models']));
     return options((data.models || data.data || []).filter(row => !row.visibility || row.visibility === 'list'));
   }
   if (provider === 'claude') return metadataSession('claude', [
@@ -142,11 +207,21 @@ async function main() {
   const results = await Promise.allSettled(providers.map(async provider => {
     const models = options(await discover(provider));
     if (!models.length) return;
+    let clientVersion = null;
+    if (provider === 'codex') {
+      const codexBin = await resolveCodexBin();
+      const versionOutput = await command(codexBin, ['--version']);
+      const parsed = parseSemver(versionOutput);
+      if (parsed.some(Boolean)) clientVersion = parsed.join('.');
+    }
     if (api && key) {
       const response = await fetch(api.replace(/\/$/, '') + '/agent/models/sync', {
         method: 'POST', headers: { 'Content-Type': 'application/json', 'X-API-Key': key },
         body: JSON.stringify({ provider, models, source: provider === 'openrouter' ? 'public-catalog'
-          : provider === 'gemini' && !process.env.GEMINI_API_KEY && !process.env.GOOGLE_API_KEY ? 'cli-bundled' : 'cli-metadata' }),
+          : provider === 'gemini' && !process.env.GEMINI_API_KEY && !process.env.GOOGLE_API_KEY ? 'cli-bundled' : 'cli-metadata',
+        // Codex `debug models` is the signed-in account's authoritative roster.
+        // Let a later refresh restore models that an older CLI/account state rejected.
+        ...(provider === 'codex' ? { clearRejected: true, clientVersion } : {}) }),
         signal: AbortSignal.timeout(15000), redirect: 'error'
       });
       if (!response.ok) throw new Error('Catalog sync unavailable');
@@ -155,4 +230,4 @@ async function main() {
   if (stamp && results.some(result => result.status === 'fulfilled')) fs.writeFileSync(stamp, new Date().toISOString(), { mode: 0o600 });
 }
 if (require.main === module) main().catch(() => { process.exitCode = 1; });
-module.exports = { discover, options, metadataSession, bundledGeminiModels, main };
+module.exports = { discover, options, metadataSession, bundledGeminiModels, resolveCodexBin, main };

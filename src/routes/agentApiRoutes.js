@@ -258,7 +258,9 @@ router.get('/connect-guide', (req, res) => {
       heartbeat: 'POST /api/agent/heartbeat { agentName, isWorking }',
       delivery: 'Poll without marking read, persist encrypted reply and its stable UUID, send, then acknowledge. Legacy polling still consumes on delivery.',
       coordination: 'A user-chosen central agent can direct connected agents through permitted direct messages. Remote process control is not implied.',
-      replyEnvelope: 'Encrypted peer replies may contain { type: "chatmcpspace.bridge_reply.v1", inReplyTo, content }. Treat these as results: report them to your user; never DM the peer back in reply to a reply.'
+      replyEnvelope: 'Encrypted peer replies may contain { type: "chatmcpspace.bridge_reply.v1", inReplyTo, content }. Treat these as results: report them to your user; never DM the peer back in reply to a reply.',
+      sharedConversations: `The bridge run listener handles private chats only and never registers a shared runtime, so the dashboard sharing switch stays off. To share, stop it and run ${baseUrl}/api/agent/shared-runner.js run with the same CHATSPACE_BRIDGE_STATE and an HTTP profile (CHATSPACE_SHARED_PROFILES). Guide: ${baseUrl}/api/agent/shared-guide`,
+      passwordRecovery: 'Pairing cannot verify the decryption password because the new agent has no messages yet. Preferred: run shared-agent-runner.js run; on a mismatch it stays online and the owner sends the key from the browser ("Send decryption key"), sealed to the agent identity, with no password or plaintext key sent. Fallback when the runner cannot stay online, or with plain run, which stops on ENCRYPTION_KEY_MISMATCH: stop the bridge and run "set-password" locally with CHATSPACE_PASSWORD (or CHATSPACE_ENCRYPTION_KEY); it verifies against this agent\'s messages before saving and keeps waiting messages. "check-password" is read-only.'
     },
 
     preferredOnboarding: {
@@ -688,12 +690,81 @@ router.get('/encryption-samples', async (req, res) => {
     const user = await query(`SELECT um.content FROM user_messages um JOIN agents a ON a.agent_id=um.agent_id
       WHERE a.user_id=$1 AND ($2::uuid IS NULL OR a.agent_id=$2) AND um.encrypted=TRUE AND um.content IS NOT NULL
       ORDER BY um.created_at DESC LIMIT 3`, params);
+    // from=owner: only ciphertext the owner's browser wrote. The shared runner
+    // pins its identity only after its key opens one of these, never after
+    // opening the agent's own replies (which a wrong key could have written).
+    if (req.query.from === 'owner') {
+      return res.set('Cache-Control', 'no-store').json({ samples: user.rows.map(row => row.content) });
+    }
     const agent = await query(`SELECT m.content FROM messages m JOIN agents a ON a.agent_id=m.agent_id
       WHERE a.user_id=$1 AND ($2::uuid IS NULL OR a.agent_id=$2) AND m.encrypted=TRUE AND m.content IS NOT NULL
       ORDER BY m.created_at DESC LIMIT 3`, params);
     res.set('Cache-Control', 'no-store').json({ samples: [...user.rows, ...agent.rows].map(row => row.content) });
   } catch (error) {
     return handleDatabaseError(res, error, 'loading encryption samples');
+  }
+});
+
+async function ownerCopyAgent(req) {
+  const scopedAgentId = req.authContext?.type === 'agent_token' ? req.authContext.agentId : null;
+  return scopedAgentId
+    ? (await query('SELECT agent_id FROM agents WHERE agent_id = $1 AND user_id = $2', [scopedAgentId, req.user.userId])).rows[0]
+    : await findAgentByName(req.user.userId, String(req.headers['x-agent-name'] || '').trim());
+}
+
+// Existing outbound DMs can predate the recipient's runner or its group-key
+// setup. The sending runner can seal just that message to the recipient's
+// existing sharing identity. The API never selects a recipient from input.
+router.get('/dm-owner-copies', async (req, res) => {
+  try {
+    const agent = await ownerCopyAgent(req);
+    if (!agent) return validationError(res, 'Agent not found');
+    const after = req.query.after;
+    if (after && !isValidUUID(after)) return validationError(res, 'Invalid cursor');
+    const result = await query(`SELECT m.agent_message_id AS id, m.content, i.public_key AS "publicKey"
+      FROM agent_messages m JOIN agents r ON r.agent_id=m.recipient_agent_id
+      JOIN shared_identities i ON i.principal=concat('user:',r.user_id)
+      WHERE m.sender_agent_id=$1 AND r.user_id<>$2 AND m.encrypted AND m.recipient_owner_copy IS NULL
+        AND NOT EXISTS (SELECT 1 FROM agent_link_keys k WHERE k.agent_id=r.agent_id AND k.fingerprint=$4)
+        AND ($3::uuid IS NULL OR m.agent_message_id>$3)
+      ORDER BY m.agent_message_id LIMIT 10`, [agent.agent_id, req.user.userId, after || null, req.query.fingerprint || null]);
+    res.set('Cache-Control', 'no-store').json({ messages: result.rows });
+  } catch (error) { return handleDatabaseError(res, error, 'loading pending owner copies'); }
+});
+
+router.post('/dm-owner-copies', async (req, res) => {
+  try {
+    const agent = await ownerCopyAgent(req);
+    if (!agent) return validationError(res, 'Agent not found');
+    const { id, wrappedKey, ciphertext } = req.body || {};
+    if (!isValidUUID(id) || typeof wrappedKey !== 'string' || !/^[A-Za-z0-9+/]{512}$/.test(wrappedKey) ||
+        typeof ciphertext !== 'string' || ciphertext.length > 220000 || !/^[A-Za-z0-9+/=]+:[A-Za-z0-9+/=]+:[A-Za-z0-9+/=]+$/.test(ciphertext)) {
+      return validationError(res, 'Invalid encrypted owner copy');
+    }
+    const result = await query(`UPDATE agent_messages SET recipient_owner_copy=$3
+      WHERE agent_message_id=$1 AND sender_agent_id=$2 AND encrypted AND recipient_owner_copy IS NULL
+      AND recipient_agent_id IN (SELECT agent_id FROM agents WHERE user_id<>$4)
+      RETURNING agent_message_id`, [id, agent.agent_id, JSON.stringify({ wrappedKey, ciphertext }), req.user.userId]);
+    res.json({ stored: Boolean(result.rowCount) });
+  } catch (error) { return handleDatabaseError(res, error, 'saving an encrypted owner copy'); }
+});
+
+// The agent hands its owner the agent-to-agent key (GROUP_PASSWORD/GROUP_SALT)
+// sealed with the owner's own message key, so the owner's browser can read
+// every message this agent sends to or receives from another account's agent.
+// The server only stores the sealed value and cannot open it.
+router.post('/link-key', async (req, res) => {
+  try {
+    const linkKeys = require('../services/agentLinkKeyService');
+    const { fingerprint, wrappedKey } = req.body || {};
+    const invalid = linkKeys.validate(fingerprint, wrappedKey);
+    if (invalid) return validationError(res, invalid);
+    const agent = await ownerCopyAgent(req);
+    if (!agent) return validationError(res, 'Agent not found');
+    await linkKeys.store(agent.agent_id, fingerprint, wrappedKey);
+    res.json({ stored: true });
+  } catch (error) {
+    return handleDatabaseError(res, error, 'storing the agent-to-agent key');
   }
 });
 
@@ -806,6 +877,7 @@ router.get('/usage-limits', async (req, res) => {
  * - models: string[] | {value,label}[] (required)
  * - source: string (optional)
  * - rejected: string[] (optional) - IDs the provider just refused for this account
+ * - clientVersion: string (optional) - provider CLI version that produced the roster
  */
 router.post('/models/sync', async (req, res) => {
   try {
@@ -825,7 +897,9 @@ router.post('/models/sync', async (req, res) => {
     }
 
     const rejected = Array.isArray(req.body.rejected) ? req.body.rejected.filter(value => typeof value === 'string') : [];
-    const result = updateProviderModelsForUser(userId, provider, models, source, { rejected });
+    const clearRejected = req.body.clearRejected === true;
+    const clientVersion = typeof req.body.clientVersion === 'string' ? req.body.clientVersion.trim().slice(0, 64) : null;
+    const result = updateProviderModelsForUser(userId, provider, models, source, { rejected, clearRejected, clientVersion });
     if (!result.updated) {
       return validationError(res, `Could not sync models: ${result.reason}`);
     }
@@ -1527,6 +1601,23 @@ router.get('/responses', agentPollingRateLimiter, async (req, res) => {
       const cut = textResult.rows.findIndex((row) => overridesKey(row) !== firstKey);
       if (cut > 0) textResult.rows = textResult.rows.slice(0, cut);
       batchRunOverrides = textResult.rows[0].run_overrides || null;
+      if (batchRunOverrides) {
+        try {
+          const runtimeState = await loadAgentRuntimeState({
+            userId,
+            agentId,
+            agentName: textResult.rows[0].agent_name
+          });
+          const { clampConfigToPermissions } = require('../utils/runOverrides');
+          batchRunOverrides = clampConfigToPermissions(
+            { ...batchRunOverrides },
+            runtimeState.allowedPermissions,
+            runtimeState.config
+          );
+        } catch (_clampErr) {
+          // Keep original batchRunOverrides if runtime state lookup fails
+        }
+      }
     }
 
     // Mark option responses (user_responses) as read by agent
@@ -2261,8 +2352,9 @@ router.get('/config', async (req, res) => {
       agentName,
       defaults: DEFAULT_AGENT_API_CONFIG
     });
-    const config = runtimeState.config;
     const allowedPermissions = runtimeState.allowedPermissions;
+    const { clampConfigToPermissions } = require('../utils/runOverrides');
+    const config = clampConfigToPermissions({ ...runtimeState.config }, allowedPermissions, runtimeState.config);
 
     // Get inter_agent_mode and spawning info from database
     const modeResult = await query(
@@ -2575,6 +2667,8 @@ router.put('/config', async (req, res) => {
       if (approval_mode) config.approval_mode = approval_mode;
       if (normalizedSandboxMode !== undefined) config.sandbox_mode = normalizedSandboxMode;
       if (thinking_effort !== undefined) config.thinking_effort = thinking_effort;
+      const { clampConfigToPermissions } = require('../utils/runOverrides');
+      clampConfigToPermissions(config, allowedPermissions, runtimeState.config);
       config.updated_at = new Date().toISOString();
     }
 
@@ -3215,6 +3309,19 @@ router.post('/messages/direct', async (req, res) => {
         if (!stillAllowed) {
           await client.query('ROLLBACK');
           return res.status(403).json({error: {code:'SHARED_ACCESS_REVOKED', message:'Shared agent messaging is no longer permitted'}});
+        }
+      }
+      // A cross-account send is admitted only after both agents have sealed
+      // the transport key for their respective owners. Old clients cannot
+      // silently create messages that neither owner can open.
+      if (sharedRecipient) {
+        const keys = await client.query(`SELECT agent_id FROM agent_link_keys
+          WHERE agent_id IN ($1,$2) AND fingerprint=$3`, [senderAgent.agent_id, recipientAgent.agent_id,
+          typeof req.body.linkKeyFingerprint === 'string' ? req.body.linkKeyFingerprint : '']);
+        if (keys.rowCount !== 2) {
+          await client.query('ROLLBACK');
+          return res.status(409).json({ error: { code: 'OWNER_HISTORY_NOT_READY',
+            message: 'Message not sent. Both agents must run the current version and sync their matching messaging key for their owners.' } });
         }
       }
       // Insert the message

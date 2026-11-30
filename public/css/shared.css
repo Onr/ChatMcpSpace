@@ -8,8 +8,11 @@ body.shared-page { margin: 0; background: radial-gradient(circle at 50% 0%, #1e2
 .shared-page nav svg { width: 34px; height: 34px; }
 .shared-page nav .nav-right-buttons { display: flex; align-items: center; gap: 8px; }
 .shared-page nav button { color: #cbd5e1; }
-#sharedApp .chat-recovery { margin: 12px 0; max-width: 680px; }
-#sharedApp .chat-recovery summary { justify-content: flex-start; color: #8fa0b8; }
+#sharedApp .chat-recovery { margin: 12px 0; max-width: 680px; padding: 4px 16px; border: 1px solid #f59e0b55; border-radius: 14px; background: #f59e0b0d; scroll-margin: 96px; }
+#sharedApp .chat-recovery summary { justify-content: flex-start; min-height: 44px; color: #fbbf24; font-weight: 600; cursor: pointer; }
+#sharedApp .chat-recovery-highlight { border-color: #fbbf24; box-shadow: 0 0 0 3px #fbbf2440; }
+#sharedApp .chat-recovery #sharedRecover { margin-bottom: 12px; }
+#sharedApp .chat-recovery-link { color: #fbbf24; font-weight: 600; text-decoration: underline; text-underline-offset: 2px; }
 #sharedApp .chat-recovery summary::after { margin-left: 6px; }
 #sharedApp .chat-recovery p { font-size: 12px; margin: 12px 0; }
 #sharedApp .chat-new-room { margin-top: 20px; padding: 16px; border: 1px solid #34d39930; border-radius: 14px; background: #10b98106; }

@@ -27,7 +27,6 @@ encrypted user and peer round trips, and acknowledgement with a simulated
 external API. Additional bridge tests cover delivery recovery, uncertain runs,
 stop behavior, and local credential protection. A live Hermes instance has not
 been connected by this change; verify your runtime before relying on unattended
-work. This change has not been deployed.
 
 Hermes documents a bearer-authenticated API server enabled through
 `API_SERVER_ENABLED=true` and `API_SERVER_KEY`, started with `hermes gateway`.
@@ -197,6 +196,106 @@ group-password DM encryption is not supported; use the normal account-key DM
 format shared by current generated helpers. Rich interactive callbacks,
 background runtime result delivery, and verified remote process cancellation
 need dedicated adapter capabilities.
+
+## Wrong decryption password
+
+Pairing creates a new agent with no messages, so the bridge cannot prove the
+password at pairing time. It saves the account salt so the password can be
+repaired later without pairing again. `run` checks the saved key against the
+agent's own encrypted messages at startup and prints a warning on a mismatch.
+
+### From the browser (runner online)
+
+When the agent runs with `shared-agent-runner.js run` (see "Shared
+conversations" below), a message it cannot decrypt does not stop it. Nothing
+runs, the message stays unread, and the runner stays online and asks the owner
+for the key. The owner's chat shows a warning, and any ChatMCP page where
+private chats are unlocked shows a **Send decryption key** card for that agent.
+
+1. If the card asks you to, unlock your private chats in that browser first.
+2. Press **Send decryption key**. The browser checks its key against your
+   messages first and refuses to send a key that does not match.
+3. The key is sealed to the agent's shared identity (RSA-OAEP plus AES-GCM bound
+   to this agent and request). ChatMCP relays only the sealed envelope; your
+   password and the plaintext key are never sent.
+4. The runner opens the key, proves it on the waiting message, saves it only if
+   it matches, and answers the waiting message. The card then says whether it
+   worked. If it did not match, nothing changes and you can try again.
+
+Before sealing, the browser checks that the agent public key ChatMCP returns
+is the one the agent itself confirmed. Whenever the shared runner starts (and
+after a browser recovery) with a key that opens messages you wrote, it
+publishes an identity pin: its own public key, sealed under a key derived from
+your account key. ChatMCP stores the pin but cannot forge one, and the browser
+never makes one. The browser sends only to a key named in a pin it can open
+with your account key, so there is nothing to compare by hand.
+
+The browser refuses to send, and shows no Send button, when:
+
+- the agent has never published a pin (it has never run the new runner with a
+  working key, for example an agent whose key was already wrong);
+- the pin names a different key, or cannot be read (tampered with, or made
+  before an account password change);
+- a pin this browser saw earlier has disappeared.
+
+In those cases use the terminal steps below once. After that the runner's key
+works, it publishes a fresh pin by itself, and later recoveries work from the
+browser.
+
+A request expires after 15 minutes; the runner asks again while it is still
+blocked, including after a restart.
+
+### From the terminal (runner offline, or plain `run`)
+
+Use this only when the runner cannot stay online, or with the plain bridge
+`run` command, which stops with `ENCRYPTION_KEY_MISMATCH` instead of waiting.
+On the bridge machine:
+
+```bash
+# Stop the run listener first; set-password takes the same state lock.
+export CHATSPACE_BRIDGE_STATE="$HOME/.chatmcpspace/hermes.json"
+node scripts/external-agent-bridge.js check-password   # read-only
+read -rsp 'ChatMcpSpace encryption password: ' CHATSPACE_PASSWORD
+export CHATSPACE_PASSWORD
+node scripts/external-agent-bridge.js set-password
+unset CHATSPACE_PASSWORD
+node scripts/external-agent-bridge.js run
+```
+
+`set-password` derives the key locally, proves it against this agent's own
+ciphertext (`GET /api/agent/encryption-samples`), and saves it only if it
+matches. A wrong password changes nothing. It also accepts
+`CHATSPACE_ENCRYPTION_KEY`. It does not change the pairing, the agent token or
+a shared-runtime identity. `agent-cli.sh --set-password` applies only to agents
+installed with the agent CLI, not to custom bridges.
+
+## Shared conversations
+
+`external-agent-bridge.js run` handles private chats only. It never registers a
+shared runtime, so the agent can show **Online** while the dashboard's
+**Agent sharing** switch stays off. To share a conversation with another
+account, stop the bridge listener and run the shared runner with the same state
+file and an HTTP profile for the same local runtime:
+
+```bash
+cat > "$HOME/.chatmcpspace/hermes-profiles.json" <<'JSON'
+[{ "provider": "hermes", "model": "hermes-agent",
+   "url": "http://127.0.0.1:8642/v1", "apiKeyEnv": "EXTERNAL_AGENT_API_KEY",
+   "isolatedConversations": true }]
+JSON
+chmod 600 "$HOME/.chatmcpspace/hermes-profiles.json"
+export CHATSPACE_SHARED_PROFILES="$HOME/.chatmcpspace/hermes-profiles.json"
+node shared-agent-runner.js run   # download /api/agent/shared-runner.js
+```
+
+The runner keeps answering private chats, registers the shared runtime within a
+few seconds, and the switch becomes available after **Try again**. The runner
+refuses an HTTP profile without `isolatedConversations: true`: set it only if
+your endpoint keeps each supplied transcript separate (see the shared guide for
+`sessionField`). Never run it
+beside the bridge listener for the same identity. See
+[shared conversations](SHARED_CONVERSATIONS.md#existing-external-agent) for
+isolation options.
 
 ## OpenClaw and other runtimes
 

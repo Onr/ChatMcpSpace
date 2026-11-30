@@ -4,7 +4,7 @@ const s = require('./service');
 
 // Only account members, never anonymous guests, can delegate their own agents.
 // Both ends must opt into listen_all; group names from different owners have
-// no shared authority. The room owner separately enables this bridge.
+// no shared authority. New rooms allow this bridge by default; the owner can turn it off.
 async function peers(userId, agentId, client = db) {
   if (process.env.FEATURE_SHARED_CONVERSATIONS !== 'true') return [];
   const result = await client.query(`SELECT DISTINCT target.agent_id, target.agent_name,

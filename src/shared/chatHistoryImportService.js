@@ -50,7 +50,11 @@ async function sourceRows(client, agentId, boundary, offset = 0, limit = 100, se
         ${userArchiveFilter} ${userSelection}
       ${dmTable ? `UNION ALL
       SELECT 'agent_message'::text,am.agent_message_id,'message'::text,am.content,am.encrypted,am.created_at,
-        jsonb_build_object('priority',am.priority,'attachments','[]'::jsonb,
+        jsonb_build_object('priority',am.priority,
+          'encryptionScope',CASE WHEN sender.user_id<>recipient.user_id THEN 'shared_dm_password' END,
+          'ownerCopy',CASE WHEN am.recipient_agent_id=$1 THEN am.recipient_owner_copy END,
+          'attachments',COALESCE((SELECT jsonb_agg(jsonb_build_object('attachmentId',a.attachment_id,'contentType',a.content_type,'fileName',a.file_name,'sizeBytes',a.size_bytes,'encrypted',a.encrypted,'ivBase64',a.iv_base64,'tagBase64',a.auth_tag_base64) ORDER BY ma.attachment_order)
+            FROM agent_message_attachments ma JOIN attachments a ON a.attachment_id=ma.attachment_id WHERE ma.agent_message_id=am.agent_message_id),'[]'::jsonb),
           'messageType',CASE WHEN am.sender_agent_id=$1 THEN 'agent_dm_sent' ELSE 'agent_dm_received' END,
           'otherAgent',CASE WHEN am.sender_agent_id=$1 THEN recipient.agent_name ELSE sender.agent_name END)
       FROM agent_messages am JOIN agents sender ON sender.agent_id=am.sender_agent_id

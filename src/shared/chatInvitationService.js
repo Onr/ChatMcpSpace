@@ -137,6 +137,7 @@ async function acceptAccountInvitation(userId, invitationId, requestId) {
       await client.query(`INSERT INTO shared_members(conversation_id,user_id,role,status,invited_by)
         VALUES($1,$2,'participant','pending',$3)
         ON CONFLICT(conversation_id,user_id) DO UPDATE SET role='participant',status='pending',invited_by=$3,expires_at=NULL`,[row.conversation_id,userId,row.inviter_id]);
+      await require('./messageAudience').stampHistoryStart(client,'shared_members',row.conversation_id,userId);
       await client.query('UPDATE shared_conversations SET membership_version=membership_version+1 WHERE id=$1',[row.conversation_id]);
       await client.query("UPDATE conversation_invitations SET state='accepted',accepted_at=NOW(),updated_at=NOW() WHERE invitation_id=$1",[invitationId]);
     }

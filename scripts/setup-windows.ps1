@@ -3,9 +3,29 @@ param([switch]$NoCreate)
 $ErrorActionPreference = 'Stop'
 $BaseUrl = '__JETSPACE_BASE_URL__'
 if ($env:OS -ne 'Windows_NT') { throw 'This installer requires native Windows PowerShell.' }
+# Started from a PowerShell 7 window, Windows PowerShell inherits PowerShell 7
+# module folders and then fails to load its own modules ("found in the module
+# ... but the module could not be loaded"). Keep only Windows PowerShell's.
+if ($PSVersionTable.PSEdition -ne 'Core') {
+    $ModuleFolders = @("$env:PSModulePath" -split ';' | Where-Object { $_ -and $_ -notmatch '[\\/]PowerShell[\\/](\d+|Modules)([\\/]|$)' })
+    $DefaultModules = Join-Path $PSHOME 'Modules'
+    if ($ModuleFolders -notcontains $DefaultModules) { $ModuleFolders += $DefaultModules }
+    $env:PSModulePath = $ModuleFolders -join ';'
+}
 $Root = Join-Path $env:LOCALAPPDATA 'Jetspace'
 $Sid = [Security.Principal.WindowsIdentity]::GetCurrent().User
 $SystemSid = [Security.Principal.SecurityIdentifier]::new('S-1-5-18')
+# Plain .NET hashing and unzip: Get-FileHash and Expand-Archive are PowerShell
+# module commands that fail with "not recognized" when module paths are missing.
+function Get-Sha256Hex {
+    param([string]$Path)
+    $Stream = [IO.File]::OpenRead($Path)
+    try {
+        $Hasher = [System.Security.Cryptography.SHA256]::Create()
+        try { return ([BitConverter]::ToString($Hasher.ComputeHash($Stream)) -replace '-', '').ToLowerInvariant() }
+        finally { $Hasher.Dispose() }
+    } finally { $Stream.Dispose() }
+}
 function Set-PrivateAcl {
     param([string]$Path)
     $Item = Get-Item -LiteralPath $Path -Force
@@ -29,10 +49,16 @@ function Set-PrivateAcl {
     } else {
         $Item.SetAccessControl($Acl)
     }
-    $Verified = Get-Acl -LiteralPath $Path
+    # Read back with .NET, not Get-Acl: Get-Acl lives in Microsoft.PowerShell.Security,
+    # which Windows PowerShell cannot load when it inherits PowerShell 7 module paths.
+    if ($PSVersionTable.PSEdition -eq 'Core') {
+        $Verified = [IO.FileSystemAclExtensions]::GetAccessControl($Item)
+    } else {
+        $Verified = $Item.GetAccessControl()
+    }
     if (-not $Verified.AreAccessRulesProtected) { throw "Could not protect installation permissions: $Path" }
-    foreach ($Access in $Verified.Access) {
-        if ($Access.AccessControlType -eq 'Allow' -and $Access.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value -notin @($Sid.Value, $SystemSid.Value)) {
+    foreach ($Access in $Verified.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
+        if ($Access.AccessControlType -eq 'Allow' -and $Access.IdentityReference.Value -notin @($Sid.Value, $SystemSid.Value)) {
             throw "Installation permissions still allow another user: $Path"
         }
     }
@@ -86,8 +112,9 @@ function Install-NodeRuntime {
         $Archive = Join-Path $NodeStage $ArchiveName
         Write-Host "Downloading Node.js $($Release.version) ($Arch) from nodejs.org..."
         Invoke-WebRequest -UseBasicParsing -Uri "$DownloadUrl/$ArchiveName" -OutFile $Archive
-        if ((Get-FileHash -LiteralPath $Archive -Algorithm SHA256).Hash -ne $Checksum.Groups[1].Value) { throw 'Node.js download integrity check failed.' }
-        Expand-Archive -LiteralPath $Archive -DestinationPath $NodeStage
+        if ((Get-Sha256Hex -Path $Archive) -ne $Checksum.Groups[1].Value.ToLowerInvariant()) { throw 'Node.js download integrity check failed.' }
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        [IO.Compression.ZipFile]::ExtractToDirectory($Archive, $NodeStage)
         $Extracted = Join-Path $NodeStage $Folder
         if (-not (Test-SupportedNode -Path (Join-Path $Extracted 'node.exe'))) { throw 'The downloaded Node.js runtime could not run or is too old.' }
         $Destination = Join-Path $Root 'nodejs'
@@ -158,7 +185,7 @@ foreach ($Lock in $ExistingItems | Where-Object { -not $_.PSIsContainer -and $_.
 foreach ($Item in Get-PrivateItems -Directory $Root) { Set-PrivateAcl -Path $Item.FullName }
 
 $Manifest = Invoke-RestMethod -Uri "$BaseUrl/setup/windows/manifest.json"
-$Required = @('windows-cli.ps1', 'windows-agent-runner.js', 'external-agent-bridge.js')
+$Required = @('windows-cli.ps1', 'windows-agent-runner.js', 'external-agent-bridge.js', 'shared-runner.js')
 $Stage = Join-Path $Root ('download-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $Stage | Out-Null
 try {
@@ -167,7 +194,7 @@ try {
         if ($Expected -notmatch '^[a-f0-9]{64}$') { throw "Missing checksum for $Name" }
         $Target = Join-Path $Stage $Name
         Invoke-WebRequest -UseBasicParsing -Uri "$BaseUrl/setup/windows/$Name" -OutFile $Target
-        if ((Get-FileHash -LiteralPath $Target -Algorithm SHA256).Hash.ToLowerInvariant() -ne $Expected) { throw "Download integrity check failed for $Name. Run setup again." }
+        if ((Get-Sha256Hex -Path $Target) -ne $Expected) { throw "Download integrity check failed for $Name. Run setup again." }
     }
     foreach ($Name in $Required) { Move-Item -LiteralPath (Join-Path $Stage $Name) -Destination (Join-Path $Root $Name) -Force }
 } finally { Remove-Item -LiteralPath $Stage -Recurse -Force -ErrorAction SilentlyContinue }

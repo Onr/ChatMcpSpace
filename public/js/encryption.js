@@ -207,6 +207,7 @@ async function encryptMessage(plaintext, key) {
  * @param {CryptoKey} key - Encryption key to store
  */
 async function storeEncryptionKey(key) {
+  agentLinkKeysCache = null;
   // Export key for storage
   const exported = await window.crypto.subtle.exportKey('raw', key);
   const keyBase64 = uint8ArrayToBase64(new Uint8Array(exported));
@@ -261,6 +262,7 @@ async function getStoredEncryptionKey({ extractable = false } = {}) {
  * Clear stored encryption key
  */
 function clearEncryptionKey() {
+  agentLinkKeysCache = null;
   const storageKey = encryptionStorageKey();
   const current = localStorage.getItem(storageKey) || sessionStorage.getItem(storageKey);
   localStorage.removeItem(storageKey);
@@ -268,6 +270,163 @@ function clearEncryptionKey() {
   // Remove a legacy copy of this same key without clearing another account.
   if (current && localStorage.getItem(ENCRYPTION_STORAGE_KEY) === current) localStorage.removeItem(ENCRYPTION_STORAGE_KEY);
   if (current && sessionStorage.getItem(LEGACY_ENCRYPTION_STORAGE_KEY) === current) sessionStorage.removeItem(LEGACY_ENCRYPTION_STORAGE_KEY);
+}
+
+// Agents of different accounts encrypt their messages to each other with a
+// separate agent-to-agent password and salt (GROUP_PASSWORD / GROUP_SALT on
+// the agents' computers). Owners enter the same values here so they can read
+// every message their agents send and receive. The key stays in this browser.
+const AGENT_LINK_STORAGE_KEY = 'agentLinkKey';
+
+function agentLinkStorageKey() {
+  const salt = encryptionSalt();
+  return salt ? `${AGENT_LINK_STORAGE_KEY}:${salt}` : AGENT_LINK_STORAGE_KEY;
+}
+
+// agent-cli installs given only --group-password use the first 16 bytes of
+// SHA-256(password) as the salt, so an empty salt field means the same.
+async function agentLinkSalt(password, salt) {
+  const trimmed = String(salt || '').trim();
+  if (trimmed) return trimmed;
+  const digest = await window.crypto.subtle.digest('SHA-256', new TextEncoder().encode(password));
+  return uint8ArrayToBase64(new Uint8Array(digest).slice(0, 16));
+}
+
+async function deriveAgentLinkKey(password, salt) {
+  return deriveKey(password, await agentLinkSalt(password, salt));
+}
+
+async function storeAgentLinkKey(key) {
+  agentLinkKeysCache = null;
+  const exported = await window.crypto.subtle.exportKey('raw', key);
+  localStorage.setItem(agentLinkStorageKey(), uint8ArrayToBase64(new Uint8Array(exported)));
+  window.dispatchEvent(new Event('agent-link:unlocked'));
+}
+
+async function getAgentLinkKey() {
+  const keyBase64 = localStorage.getItem(agentLinkStorageKey());
+  if (!keyBase64) return null;
+  try {
+    return await window.crypto.subtle.importKey('raw', base64ToUint8Array(keyBase64),
+      { name: ENCRYPTION_PARAMS.algorithm, length: ENCRYPTION_PARAMS.keyLength }, false, ['decrypt']);
+  } catch (error) {
+    console.error('Failed to load the agent-to-agent key:', error);
+    return null;
+  }
+}
+
+function clearAgentLinkKey() {
+  agentLinkKeysCache = null;
+  localStorage.removeItem(agentLinkStorageKey());
+}
+
+// Each of the user's agents hands over its agent-to-agent key, sealed with
+// the user's own message key (POST /api/agent/link-key). Opening those here
+// lets the owner read every message their agents send to and receive from
+// other accounts' agents, with nothing to type. Keys stay in memory.
+let agentLinkKeysCache = null;
+
+async function quietDecrypt(ciphertext, key) {
+  const [iv, tag, body] = String(ciphertext).split(':').map(base64ToUint8Array);
+  const bytes = new Uint8Array(body.length + tag.length);
+  bytes.set(body); bytes.set(tag, body.length);
+  return new TextDecoder().decode(await window.crypto.subtle.decrypt({ name: 'AES-GCM', iv, tagLength: 128 }, key, bytes));
+}
+
+async function loadAgentLinkKeys() {
+  const keys = [];
+  const seen = new Set();
+  const ownerKey = await getStoredEncryptionKey();
+  let complete = false;
+  if (ownerKey) {
+    try {
+      const response = await fetch('/api/user/agent-link-keys', { credentials: 'same-origin', cache: 'no-store' });
+      if (response.ok) {
+        for (const entry of (await response.json()).keys || []) {
+          if (seen.has(entry.fingerprint)) continue;
+          try {
+            const raw = base64ToUint8Array(await quietDecrypt(entry.wrappedKey, ownerKey));
+            if (raw.length !== 32) continue;
+            keys.push(await window.crypto.subtle.importKey('raw', raw, { name: ENCRYPTION_PARAMS.algorithm, length: ENCRYPTION_PARAMS.keyLength }, false, ['decrypt']));
+            seen.add(entry.fingerprint);
+          } catch (_) { /* Sealed with an older account password. */ }
+        }
+        complete = true;
+      }
+    } catch (_) { /* Offline: try again on the next message. */ }
+  }
+  // A password typed in an earlier version of this page still works.
+  const typed = await getAgentLinkKey();
+  if (typed) keys.push(typed);
+  if (typed) seen.add('typed'); // Changing it dispatches agent-link:unlocked itself.
+  return { keys, fingerprints: [...seen], loadedAt: complete ? Date.now() : 0, attemptedAt: Date.now() };
+}
+
+async function getAgentLinkKeys({ refresh = false } = {}) {
+  // An agent may hand over its key after this page loaded; look again at most
+  // every 30 seconds while some message stays locked.
+  const cached = agentLinkKeysCache ? await agentLinkKeysCache : null;
+  if (refresh || !cached || (!cached.loadedAt && Date.now() - cached.attemptedAt > 5000)) {
+    agentLinkKeysCache = loadAgentLinkKeys();
+    noteAgentLinkKeys(agentLinkKeysCache).catch(() => {});
+  }
+  return (await agentLinkKeysCache).keys;
+}
+
+// Views that already show locked messages re-open them once an agent hands
+// over a key the page did not have yet (no reload needed).
+let knownAgentLinkKeys = null;
+async function noteAgentLinkKeys(loading) {
+  const { fingerprints } = await loading;
+  if (knownAgentLinkKeys && fingerprints.some(id => !knownAgentLinkKeys.has(id))) {
+    window.dispatchEvent(new Event('agent-link:unlocked'));
+  }
+  knownAgentLinkKeys = new Set(fingerprints);
+}
+
+const ownerCopyChecks = new WeakMap();
+async function refreshDmOwnerCopies(messages) {
+  const now = Date.now();
+  const waiting = messages.filter(m => m?.type === 'agent_dm_received' && !m.ownerCopy &&
+    now - (ownerCopyChecks.get(m) || 0) >= 30000).slice(0, 50);
+  if (!waiting.length) return;
+  const byId = new Map(waiting.map(m => [m.messageId, m]));
+  for (const message of waiting) ownerCopyChecks.set(message, now);
+  try {
+    const response = await fetch('/api/user/dm-owner-copies?ids=' + encodeURIComponent([...byId.keys()].join(',')), { cache: 'no-store' });
+    if (!response.ok) return;
+    for (const row of (await response.json()).messages || []) {
+      if (byId.has(row.id)) byId.get(row.id).ownerCopy = row.ownerCopy;
+    }
+  } catch (_) { /* The next poll retries. */ }
+}
+
+// Returns { content, key } for a message between agents of different
+// accounts, or null while none of the owner's agents has handed over its key.
+async function decryptAgentLinkMessage(ciphertext, message = null) {
+  if (typeof ciphertext !== 'string' || ciphertext.split(':').length !== 3) return null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    for (const key of await getAgentLinkKeys()) {
+      try { return { content: await quietDecrypt(ciphertext, key), key }; } catch (_) { /* Another agent's key. */ }
+    }
+    const cached = agentLinkKeysCache ? await agentLinkKeysCache : null;
+    if (attempt || !cached || Date.now() - cached.attemptedAt < 30000) break;
+    agentLinkKeysCache = loadAgentLinkKeys(); noteAgentLinkKeys(agentLinkKeysCache).catch(() => {});
+  }
+  if (message?.ownerCopy && window.InPlaceChat?.readDmOwnerCopy) {
+    try { return { content: await window.InPlaceChat.readDmOwnerCopy(message), key: null }; }
+    catch (_) { /* The local sharing identity may still be loading. */ }
+  }
+  return null;
+}
+
+function isAgentLinkMessage(message) {
+  return message?.encryptionScope === 'shared_dm_password';
+}
+
+// True when the key opens at least one of the given ciphertexts.
+async function agentLinkKeyOpens(key, samples) {
+  return matchesCiphertext(key, samples.filter(Boolean));
 }
 
 async function createAgentConnectionCode() {
@@ -521,6 +680,15 @@ window.E2EEncryption = {
   verifyMessageKey,
   encryptionStorageKey,
   createAgentConnectionCode,
+  deriveAgentLinkKey,
+  storeAgentLinkKey,
+  getAgentLinkKey,
+  getAgentLinkKeys,
+  refreshDmOwnerCopies,
+  decryptAgentLinkMessage,
+  clearAgentLinkKey,
+  isAgentLinkMessage,
+  agentLinkKeyOpens,
   // Text encryption (existing)
   deriveKey,
   encryptMessage,

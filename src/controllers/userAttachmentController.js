@@ -505,6 +505,7 @@ async function downloadAttachment(req, res) {
     // 1. Direct agent_id on attachment (for user-uploaded attachments)
     // 2. Through message_attachments -> messages -> agents
     // 3. Through user_message_attachments -> user_messages -> agents
+    // 4. Through agent_message_attachments -> agent_messages -> either agent
     const accessResult = await query(`
       SELECT
         a.attachment_id,
@@ -521,11 +522,19 @@ async function downloadAttachment(req, res) {
       LEFT JOIN user_message_attachments uma ON a.attachment_id = uma.attachment_id
       LEFT JOIN user_messages um ON uma.user_message_id = um.user_message_id
       LEFT JOIN agents ag3 ON um.agent_id = ag3.agent_id
+      LEFT JOIN agent_message_attachments ama ON a.attachment_id = ama.attachment_id
+      LEFT JOIN agent_messages am ON ama.agent_message_id = am.agent_message_id
+      LEFT JOIN agents ag4 ON am.sender_agent_id = ag4.agent_id
+      LEFT JOIN agents ag5 ON am.recipient_agent_id = ag5.agent_id
       WHERE a.attachment_id = $1
         AND (
           ag.user_id = $2
           OR ag2.user_id = $2
           OR ag3.user_id = $2
+          -- 4. A file in a message between agents: the owner of the sending or
+          -- the receiving agent (files from another account's agent included).
+          OR ag4.user_id = $2
+          OR ag5.user_id = $2
         )
       LIMIT 1
     `, [attachmentId, userId]);

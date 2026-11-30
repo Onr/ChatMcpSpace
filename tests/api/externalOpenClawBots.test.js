@@ -197,8 +197,10 @@ describe('External OpenClaw bot onboarding', () => {
       const result = await request(app).get('/api/agent/messages/direct?markRead=false')
         .set('X-API-Key', apiKey).set('X-Agent-Name', 'Central').expect(200);
       expect(JSON.parse(open(result.body.messages[0].content, key))).toEqual({ type: REPLY_TYPE, inReplyTo: assignment.body.messageId, content: 'Result 2' });
+      // The owner reads the reply itself in the agent's chat, so no second
+      // "Reply to Central" copy is posted there.
       const mirror = await query('SELECT content FROM messages WHERE agent_id = $1', [agentId]);
-      expect(mirror.rows.map(row => open(row.content, key))).toContain('Reply to Central:\n\nResult 2');
+      expect(mirror.rows.map(row => open(row.content, key))).toEqual(['Result 1']);
       await bridge.tick();
       expect(calls).toHaveLength(2);
     } finally { await pool.end(); }

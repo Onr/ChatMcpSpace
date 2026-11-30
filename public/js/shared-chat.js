@@ -26,9 +26,42 @@
   // Production caches compiled views. Also support pages rendered with the old
   // form so a refreshed static script does not require a service restart.
   prepareAgentControls();
-  function error(e) {
-    $('sharedError').textContent = e?.message || String(e);
+  // Recovery was a small collapsed grey line that people could not find. It
+  // gets an anchor (/shared#recover) and plain copy here rather than in the
+  // cached view, and opens, highlights and scrolls into view on demand.
+  const RECOVER_PHRASE = 'Recover shared encryption access';
+  const recovery = app.querySelector('.chat-recovery');
+  if (recovery) {
+    recovery.id = 'recover';
+    const note = recovery.querySelector('p');
+    if (note) note.textContent = 'Use this only if your sharing key cannot be opened in any browser you still have. Recovery makes a new sharing key for your account. Every shared chat you are in then pauses until another manager of that chat approves your access again. A chat where you are the only manager cannot be approved, so try the browser where sharing was first set up before you recover.';
   }
+  function revealRecovery() {
+    if (!recovery) return;
+    recovery.open = true;
+    recovery.classList.add('chat-recovery-highlight');
+    window.SharingUI?.setView?.($('sharedWorkspace'), 'rooms');
+    recovery.scrollIntoView?.({ behavior: 'smooth', block: 'center' });
+    $('sharedRecover')?.focus?.({ preventScroll: true });
+  }
+  function error(e) {
+    const box = $('sharedError'), message = e?.message || String(e);
+    box.textContent = message;
+    // Never innerHTML: server messages flow through here. The phrase becomes
+    // a real button that jumps to the recovery section.
+    const at = message.indexOf(RECOVER_PHRASE);
+    if (!recovery || at < 0) return;
+    box.textContent = message.slice(0, at);
+    const jump = document.createElement('a');
+    jump.href = '#recover';
+    jump.className = 'chat-recovery-link';
+    jump.textContent = RECOVER_PHRASE;
+    jump.addEventListener('click', event => { event.preventDefault(); revealRecovery(); });
+    box.append(jump, message.slice(at + RECOVER_PHRASE.length));
+    if (e?.code === 'SHARED_IDENTITY_ELSEWHERE') revealRecovery();
+  }
+  if (location.hash === '#recover') revealRecovery();
+  window.addEventListener('hashchange', () => { if (location.hash === '#recover') revealRecovery(); });
   async function api(path = '', body, method) {
     const response = await fetch('/api/user/shared' + path, {
       method: method || (body ? 'POST' : 'GET'),
@@ -339,7 +372,8 @@
       warning.dataset.rosterMismatch = 'true';
       members.append(warning);
     }
-    for (const id of ['sharedInvite', 'sharedProfile', 'sharedStop', 'sharedRetry', 'sharedSkip']) $(id).hidden = !manager;
+    for (const id of ['sharedInvite', 'sharedStop', 'sharedRetry', 'sharedSkip']) $(id).hidden = !manager;
+    $('sharedProfile').hidden = mine.role !== 'owner';
     const profiles = $('sharedProfile').elements.profile;
     syncOptions(profiles, (context.runtime?.capabilities.profiles || []).map(p => ({
       value: JSON.stringify(p), text: p.provider + ' / ' + p.model
@@ -538,7 +572,7 @@
     if ($('sharedRoleBadge')) $('sharedRoleBadge').textContent = context.room.member.role === 'owner' ? 'Owner' : context.room.member.role === 'manager' ? 'Manager' : 'Collaborator';
     const pending = context.room.member.status !== 'active';
     $('sharedComposer').hidden = pending;
-    $('sharedStatus').textContent = pending ? 'Waiting for an unlocked manager to provide encrypted access.' : context.room.rotation_required ? 'Key rotation required before sending.' : Date.now() - new Date(context.runtime?.last_seen_at).getTime() > 120000 ? 'Agent offline or stale. Requests remain queued.' : 'Shared chat connected.';
+    $('sharedStatus').textContent = pending ? 'You have joined. Accepting does not include the chat key: the owner or a manager provides it automatically the next time they open this chat in their browser. Messages appear here then. Nothing else is needed from you.' : context.room.rotation_required ? 'Key rotation required before sending.' : Date.now() - new Date(context.runtime?.last_seen_at).getTime() > 120000 ? 'Agent offline or stale. Requests remain queued.' : 'Shared chat connected.';
     if (pending) return;
     await controls();
     const messages = await allMessages();
@@ -583,15 +617,17 @@
   $('sharedRecover').onclick = async () => {
     try {
       if (!confirm('Replace your shared identity? Every shared chat will require another manager to approve access.')) return;
-      const account = await getStoredEncryptionKey();
-      if (!account) throw new Error('Unlock your current account encryption first.');
+      const principal = 'user:' + userId;
+      // A recovered key is sealed with the password so every browser can open it.
+      const identityKey = await getStoredEncryptionKey();
+      if (!identityKey) throw new Error('Recovering needs your agent encryption password in this browser. Open the dashboard (/dashboard), enter the password you chose when you set up your agents, then come back and try again.');
       await listing();
-      const pair = await C.identity(account, 'user:' + userId);
+      const pair = await C.identity(identityKey, principal);
       await api('/identity/recover', {
         ...pair,
         confirm: true
       });
-      privateKey = await C.privateKey(account, pair.privateKey, 'user:' + userId);
+      privateKey = await C.privateKey(identityKey, pair.privateKey, principal);
       active = null;
       keys.clear();
       $('sharedConversation').hidden = true;
@@ -602,20 +638,53 @@
       error(e);
     }
   };
+  // A sharing key sealed by this browser's local key moves onto the agent
+  // encryption password, so any browser with the password can open it.
+  async function resealWithAccountKey(browserKey, accountKey, saved, principal) {
+    try {
+      const jwk = await C.decrypt(browserKey, saved.private_key, principal);
+      if (!jwk || !saved.public_key || jwk.n !== saved.public_key.n) return;
+      const sealed = await C.encrypt(accountKey, jwk, principal);
+      await C.privateKey(accountKey, sealed, principal);
+      await api('/identity/private', { publicKey: saved.public_key, privateKey: sealed }, 'PUT');
+    } catch (e) { console.warn('The sharing key could not be moved to the encryption password yet.', e?.message || e); }
+  }
   bind('sharedUnlock', async form => {
     const account = await getStoredEncryptionKey();
-    if (!account) throw new Error('Open your private dashboard and unlock encryption first, then return here.');
     await listing();
     ownName = form.elements.displayName.value.trim();
+    const principal = 'user:' + userId;
     let saved = await api('/identity');
     if (!saved) {
-      const pair = await C.identity(account, 'user:' + userId);
+      // New sharing keys are sealed with the password, never a browser-only key.
+      if (!account) throw new Error('Shared chats need your agent encryption password in this browser. Open the dashboard (/dashboard), enter the password you chose when you set up your agents, then come back and press Open shared chats.');
+      const pair = await C.identity(account, principal);
       saved = await api('/identity', {
         ...pair,
         displayName: ownName
       }, 'PUT');
+      privateKey = await C.privateKey(account, saved.private_key, principal);
+    } else {
+      const candidates = account ? [account] : [];
+      for (const identityKey of candidates) {
+        try { privateKey = await C.privateKey(identityKey, saved.private_key, principal); break; }
+        catch (_) { /* Try the browser identity key before requesting recovery. */ }
+      }
+      if (!privateKey) {
+        const deviceKey = await C.deviceKey(principal, { create: false });
+        if (deviceKey) {
+          try { privateKey = await C.privateKey(deviceKey, saved.private_key, principal); }
+          catch (_) { /* The identity belongs to another local key. */ }
+          if (privateKey && account) await resealWithAccountKey(deviceKey, account, saved, principal);
+        }
+      }
+      // No account key: the agent encryption password was never entered in
+      // this browser. With it: the identity was sealed by another browser.
+      if (!privateKey) {
+        if (account) throw Object.assign(new Error('Your sharing key is still locked to the browser where sharing was first set up, so this browser cannot open it, even with your password. Open the dashboard once in that browser and enter your agent encryption password there. The key then moves to your password and works in any browser. If you no longer have that browser, use Recover shared encryption access (opened below). That makes a new sharing key, and your own access to each shared chat then pauses until another manager of that chat approves it, so do not use it on a chat where you are the only manager.'), { code: 'SHARED_IDENTITY_ELSEWHERE' });
+        throw new Error('Shared chats need your agent encryption password in this browser. Open the dashboard (/dashboard), enter the password you chose when you set up your agents, then come back and press Open shared chats.');
+      }
     }
-    privateKey = await C.privateKey(account, saved.private_key, 'user:' + userId);
     $('sharedUnlock').hidden = true;
     $('sharedWorkspace').hidden = false;
     await listing();

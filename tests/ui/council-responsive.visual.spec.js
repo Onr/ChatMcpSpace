@@ -85,6 +85,22 @@ test('80 agents fit the real chamber, remain reachable, and resize through the d
   await assertOrbits(page,80);
   await page.screenshot({path:test.info().outputPath('crowded-council.png')});
 });
+test('resizing to the tablet agent list keeps the chat to its right', async ({ page }) => {
+  await ready(page, 1045, 771);
+  await page.locator('#agentSeats > .agent-seat').first().evaluate(el => el.click());
+  const chamber = page.locator('#dashboardRoot .council-chamber');
+  const chat = page.locator('#dashboardRoot .chat-tile--main');
+  for (const [width, height] of [[1045, 771], [819, 869], [768, 869], [1045, 771]]) {
+    await page.setViewportSize({ width, height });
+    await expect(chamber).toBeVisible();
+    await expect(chat).toBeVisible();
+    await expect.poll(async () => {
+      const [left, right] = await Promise.all([chamber.boundingBox(), chat.boundingBox()]);
+      return Boolean(left && right && left.x + left.width <= right.x + 1 && right.x + right.width <= width + 1);
+    }).toBe(true);
+    if (width < 1024) await expect(page.locator('#agentListPanel')).toBeVisible();
+  }
+});
 test('the 393 by 244 screenshot area keeps non-overlapping spheres in rings',async({page})=>{
   await ready(page);
   await page.evaluate(()=>{

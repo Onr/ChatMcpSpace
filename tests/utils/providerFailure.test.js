@@ -56,9 +56,43 @@ test('shared notices omit owner model choices and private metadata; unknown erro
   expect(providerFailureMessage({ category: 'timeout' }, { timeoutMs: 1800000 })).toContain('30-minute time limit');
 });
 
+test('a shared room gets a plain notice for an unknown failure, and the runner keeps taking messages', () => {
+  const text = providerFailureMessage({ category: 'unknown' }, { shared: true });
+  expect(text).toContain('This request did not finish, so no reply was sent.');
+  expect(text).toContain('ready for new messages');
+  expect(text).not.toMatch(/stopped before returning|send a new message when it is ready|has been preserved/);
+  // Private chats keep the owner-facing wording.
+  expect(providerFailureMessage({ category: 'unknown' })).toContain('stopped before returning a confirmed result');
+});
+
+test('replies the parser refuses and empty provider output get their own categories', () => {
+  expect(providerFailure(Object.assign(new Error('Invalid structured reply recipients; output retained for review'), { code: 'REPLY_FORMAT' })).category).toBe('reply_format');
+  expect(providerFailure(Object.assign(new Error('Provider returned no final text.'), { code: 'EMPTY_PROVIDER_RESPONSE' })).category).toBe('empty_response');
+  const shared = providerFailureMessage({ category: 'reply_format' }, { shared: true });
+  expect(shared).toContain('not in a format that could be delivered safely');
+  expect(shared).toContain('so it was not sent. Send the request again.');
+  expect(shared).toContain('The agent owner can help: If it happens again');
+});
+
 test('structured usage limits and RetryInfo remain useful as provider error formats change', () => {
   const quota = JSON.stringify({ error: { type: 'usage_limit_reached', resets_at: (now + 3600000) / 1000 } });
   expect(providerFailure({}, quota, { now })).toEqual({ category: 'quota', retryAt: '2030-04-03T07:00:00.000Z' });
   const throttle = JSON.stringify({ error: { status: 'RESOURCE_EXHAUSTED', details: [{ '@type': 'type.googleapis.com/google.rpc.RetryInfo', retryDelay: '31s' }] } });
   expect(providerFailure({}, throttle, { now })).toEqual({ category: 'rate_limit', retryAt: '2030-04-03T06:00:31.000Z' });
+});
+
+test('the agent\'s own tool output early in a long log does not decide the category', () => {
+  const toolOutput = [
+    "  jest.doMock('../../src/utils/securityLogger', () => ({ logUnauthorizedAccess: jest.fn() }));",
+    '    error: permission denied for database postgres',
+    '{"error":{"status":401,"message":"fixture"}}',
+    '{"status_code":403}'
+  ].join('\n') + '\n' + 'x'.repeat(8000) + '\n';
+  const codexGaveUp = 'ERROR: Reconnecting... 4/5\nERROR: Reconnecting... 5/5\n'
+    + 'ERROR codex_models_manager::manager: failed to refresh available models: request timed out\n'
+    + 'tokens used\n112,780\n[01:12:06] [ERROR] Codex CLI failed (exit 1)';
+  expect(providerFailure(new Error('Codex CLI failed (exit 1)'), toolOutput + codexGaveUp).category).toBe('network');
+  expect(providerFailure(new Error('Codex CLI failed (exit 1)'), toolOutput + 'tokens used\n9\n').category).toBe('unknown');
+  expect(providerFailure({}, 'logUnauthorizedAccess was called').category).toBe('unknown');
+  expect(providerFailure({}, 'HTTP 401 Unauthorized').category).toBe('authentication');
 });

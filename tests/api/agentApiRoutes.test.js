@@ -1002,3 +1002,38 @@ describe('Agent API routes', () => {
     await pool.end();
   });
 });
+
+describe('POST /api/agent/link-key', () => {
+  const wrapped = () => ['aXYxMjM0NTY3ODkw', 'dGFndGFndGFndGFndGFn', 'Y2lwaGVydGV4dA=='].join(':');
+
+  it('stores the sealed agent-to-agent key for the token\'s own agent, once per fingerprint', async () => {
+    const own = uuidv4();
+    const f = await createAgentApiTestContext({ scopedAgentId: own });
+    try {
+      await f.query('INSERT INTO agents(agent_id,user_id,agent_name,position) VALUES($1,$2,$3,1)', [own, f.userId, 'Own']);
+      await request(f.app).post('/api/agent/link-key').send({ fingerprint: 'a'.repeat(32), wrappedKey: wrapped() }).expect(200, { stored: true });
+      await request(f.app).post('/api/agent/link-key').send({ fingerprint: 'a'.repeat(32), wrappedKey: wrapped() }).expect(200);
+      await request(f.app).post('/api/agent/link-key').send({ fingerprint: 'b'.repeat(32), wrappedKey: wrapped() }).expect(200);
+      const rows = await f.query('SELECT agent_id, fingerprint FROM agent_link_keys ORDER BY fingerprint');
+      expect(rows.rows).toEqual([{ agent_id: own, fingerprint: 'a'.repeat(32) }, { agent_id: own, fingerprint: 'b'.repeat(32) }]);
+    } finally { await f.pool.end(); }
+  });
+
+  it('rejects a plaintext key or a malformed fingerprint, and an agent of another account', async () => {
+    const other = uuidv4();
+    const f = await createAgentApiTestContext({ scopedAgentId: other });
+    try {
+      const { userId: otherUser } = await seedUser(f.query, { email: 'link-other@example.com' });
+      await f.query('INSERT INTO agents(agent_id,user_id,agent_name,position) VALUES($1,$2,$3,1)', [other, otherUser, 'NotMine']);
+      await request(f.app).post('/api/agent/link-key').send({ fingerprint: 'a'.repeat(32), wrappedKey: 'plain-group-key' }).expect(400);
+      await request(f.app).post('/api/agent/link-key').send({ fingerprint: 'NOT-HEX', wrappedKey: wrapped() }).expect(400);
+      await request(f.app).post('/api/agent/link-key').send({ fingerprint: 'a'.repeat(32), wrappedKey: wrapped() }).expect(400);
+      expect((await f.query('SELECT COUNT(*)::int AS n FROM agent_link_keys')).rows[0].n).toBe(0);
+    } finally { await f.pool.end(); }
+  });
+
+  it('needs DM write: a read-only token cannot replace the owner\'s reading key', () => {
+    const { requiredScopeForRequest } = jest.requireActual('../../src/middleware/authMiddleware');
+    expect(requiredScopeForRequest({ method: 'POST', path: '/link-key' })).toBe('agent.dm.write');
+  });
+});

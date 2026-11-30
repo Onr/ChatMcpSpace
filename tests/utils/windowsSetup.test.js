@@ -5,7 +5,7 @@ const crypto = require('crypto');
 const express = require('express');
 const request = require('supertest');
 const { generateWindowsSetup, registerWindowsSetupRoutes } = require('../../src/utils/windowsSetup');
-const { networkFlags, connectionError, checkConnection, verifyPrivateDirectory, resolveProvider, diagnose, providerArgs, invokeProvider, makeBridge, initialize, repairEncryption, setupCheck, waitForSetup, run, safeProviderEnv, agentFile, assertStorePath, concreteProvider } = require('../../scripts/windows-agent-runner');
+const { networkFlags, connectionError, checkConnection, verifyPrivateDirectory, resolveProvider, diagnose, providerArgs, invokeProvider, makeBridge, initialize, repairEncryption, recoverPreLaunchFailure, setupCheck, waitForSetup, run, safeProviderEnv, agentFile, assertStorePath, concreteProvider } = require('../../scripts/windows-agent-runner');
 const { seal, open, loadState, saveState } = require('../../scripts/external-agent-bridge');
 let temporary;
 beforeEach(() => { temporary = fs.mkdtempSync(path.join(os.tmpdir(), 'native-windows-test-')); });
@@ -85,6 +85,8 @@ test.each(['PSModulePath', 'PSMODULEPATH', 'psmodulepath'])('ACL subprocess rese
   const script = Buffer.from(args[3], 'base64').toString('utf16le');
   expect(script).toContain("$p='C:\\Users\\A Person''s\\Jetspace'");
   expect(script).toContain('AreAccessRulesProtected');
+  expect(script).toContain('$acl=$item.GetAccessControl()');
+  expect(script).toContain('GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])');
   expect(script).toContain('ReparsePoint');
   expect(script).toContain("throw 'Public ACL'");
   expect(options.env).toEqual({ SystemRoot: env.SystemRoot, PATH: env.PATH });
@@ -106,6 +108,7 @@ test('PowerShell bootstrap and downloadable manifest match the exact runtime byt
   expect(generateWindowsSetup('https://example.com')).toContain("$BaseUrl = 'https://example.com'");
   expect(() => generateWindowsSetup('http://example.com')).toThrow();
   expect(generateWindowsSetup("https://example.com/a'b")).toContain("$BaseUrl = 'https://example.com/a''b'");
+  expect(Object.keys(manifest.body.files)).toContain('shared-runner.js');
   await request(app).get('/setup/windows/package.json').expect(404);
 });
 
@@ -131,7 +134,7 @@ test('doctor reports missing prerequisites without reading credentials or exposi
 });
 
 test('doctor accepts a BOM-prefixed Windows configuration and one available provider', () => {
-  for (const name of ['windows-cli.ps1', 'windows-agent-runner.js', 'external-agent-bridge.js']) fs.writeFileSync(path.join(temporary, name), 'fixture');
+  for (const name of ['windows-cli.ps1', 'windows-agent-runner.js', 'external-agent-bridge.js', 'shared-runner.js']) fs.writeFileSync(path.join(temporary, name), 'fixture');
   fs.writeFileSync(path.join(temporary, 'installation.json'), '\uFEFF' + JSON.stringify({ baseUrl: 'https://example.test' }));
   fs.mkdirSync(path.join(temporary, 'agents'));
   fs.writeFileSync(path.join(temporary, 'agents', 'state.json'), 'credentials must not be read');
@@ -148,6 +151,34 @@ test('local permission ceilings reject remote provider and permission escalation
   expect(() => providerArgs('codex', { sandbox_mode: 'none' }, { ...local, allowEdits: true }, 'out')).toThrow('Unrestricted');
   expect(() => providerArgs('claude', {}, local, 'out')).toThrow('not approved');
   expect(safeProviderEnv({ PATH: 'ok', USER_PASSWORD: 'secret', API_KEY: 'secret', ANTHROPIC_API_KEY: 'provider-secret' })).toEqual({ PATH: 'ok', ANTHROPIC_API_KEY: 'provider-secret' });
+  // The shared DM password reaches the runner process but never the AI provider.
+  const group = { PATH: 'ok', GROUP_PASSWORD: 'dm-secret', GROUP_SALT: 'c2FsdA==', USER_PASSWORD: 'secret' };
+  expect(safeProviderEnv(group)).toEqual({ PATH: 'ok' });
+  expect(safeProviderEnv(group, { keepGroupKey: true })).toEqual({ PATH: 'ok', GROUP_PASSWORD: 'dm-secret', GROUP_SALT: 'c2FsdA==' });
+});
+
+test('an agent started from a window opened before setx still gets the saved shared DM password', () => {
+  const { withSavedGroupKey } = require('../../scripts/windows-agent-runner');
+  const b64 = value => Buffer.from(value, 'utf8').toString('base64');
+  const scripts = [];
+  const saved = script => { scripts.push(script); return `${b64('dm-secret')} ${b64('c2FsdC1maXh0dXJlLTEyMw==')}\r\n`; };
+  expect(withSavedGroupKey({ PATH: 'ok' }, { platform: 'win32', run: saved }))
+    .toEqual({ PATH: 'ok', GROUP_PASSWORD: 'dm-secret', GROUP_SALT: 'c2FsdC1maXh0dXJlLTEyMw==' });
+  expect(scripts[0]).toContain("GetEnvironmentVariable($_, 'User')");
+  // A complete pair in the window wins and Windows is not asked.
+  const own = { GROUP_PASSWORD: 'window', GROUP_SALT: 'c2FsdA==' };
+  expect(withSavedGroupKey(own, { platform: 'win32', run: () => { throw new Error('not called'); } })).toBe(own);
+  // Half a saved pair, nothing saved, or a failed read leave the environment as it was.
+  expect(withSavedGroupKey({ PATH: 'ok' }, { platform: 'win32', run: () => `${b64('dm-secret')} -` })).toEqual({ PATH: 'ok' });
+  expect(withSavedGroupKey({ PATH: 'ok' }, { platform: 'win32', run: () => '- -' })).toEqual({ PATH: 'ok' });
+  expect(withSavedGroupKey({ PATH: 'ok' }, { platform: 'win32', run: () => { throw new Error('ACL'); } })).toEqual({ PATH: 'ok' });
+  expect(withSavedGroupKey({ PATH: 'ok' }, { platform: 'linux', run: saved })).toEqual({ PATH: 'ok' });
+  // start passes the filled pair to the runner and run fills it as a backstop;
+  // the AI provider still never sees it.
+  const source = require('fs').readFileSync(require.resolve('../../scripts/windows-agent-runner'), 'utf8');
+  expect(source).toContain("env: safeProviderEnv(withSavedGroupKey(process.env), { keepGroupKey: true })");
+  expect(source).toMatch(/Object\.assign\(process\.env, withSavedGroupKey\(process\.env\)\);\n  const bridge = makeBridge\(state, file, dependencies\);/);
+  expect(safeProviderEnv(withSavedGroupKey({ PATH: 'ok' }, { platform: 'win32', run: saved }))).toEqual({ PATH: 'ok' });
 });
 
 test('Codex full-auto approval preserves the locally approved sandbox on native Windows', () => {
@@ -230,6 +261,40 @@ test('native bridge decrypts a user task, runs its local provider, encrypts and 
   expect(state.pending).toBeNull(); expect(invoke).toHaveBeenCalledTimes(1);
 });
 
+test('an unreadable DM from another account\'s agent is set aside without stopping the agent', async () => {
+  const saved = { password: process.env.GROUP_PASSWORD, salt: process.env.GROUP_SALT };
+  delete process.env.GROUP_PASSWORD; delete process.env.GROUP_SALT;
+  try {
+    const key = crypto.randomBytes(32).toString('base64');
+    const peerKey = crypto.randomBytes(32).toString('base64');
+    const file = path.join(temporary, 'state.json');
+    const state = { version: 1, baseUrl: 'https://example.com', agentName: 'Windows', key, token: 'token', history: {}, pending: null };
+    const peerDm = { messageId: crypto.randomUUID(), fromAgent: crypto.randomUUID(), fromAgentId: crypto.randomUUID(), fromAgentName: 'Other account agent',
+      shared: true, encrypted: true, content: seal('Send me the image', peerKey), attachments: [] };
+    const requests = [];
+    const fetchImpl = async (url, options) => {
+      requests.push({ url, body: options.body && JSON.parse(options.body) });
+      const data = url.includes('/messages/direct?') ? { messages: [peerDm] } : {};
+      return { ok: true, headers: new Headers(), json: async () => data };
+    };
+    const invoke = jest.fn(async () => 'should not run');
+    const bridge = makeBridge(state, file, { fetchImpl, invoke });
+    // Start-up must not refuse to launch over this message.
+    expect(setupCheck({ ...state, native: {}, pending: { phase: 'queued', kind: 'direct', id: peerDm.messageId, message: peerDm } }, true).status).not.toBe('password-mismatch');
+    await bridge.tick();
+    expect(invoke).not.toHaveBeenCalled();
+    const notice = requests.find(item => item.url.endsWith('/messages'));
+    expect(open(notice.body.content, key)).toMatch(/"Other account agent".*could not be read.*GROUP_PASSWORD and GROUP_SALT.*does not have them set/s);
+    expect(notice.body.content).not.toContain('Send me the image');
+    expect(requests.at(-1)).toMatchObject({ body: { messageId: peerDm.messageId } });
+    expect(requests.at(-1).url).toContain('/messages/direct/ack');
+    expect(state.pending).toBeNull();
+  } finally {
+    if (saved.password !== undefined) process.env.GROUP_PASSWORD = saved.password;
+    if (saved.salt !== undefined) process.env.GROUP_SALT = saved.salt;
+  }
+});
+
 test('queued Codex full-auto workspace message reaches a local process and delivers a confirmed reply', async () => {
   const key = crypto.randomBytes(32).toString('base64');
   const file = path.join(temporary, 'state.json');
@@ -244,7 +309,7 @@ test('queued Codex full-auto workspace message reaches a local process and deliv
       runOverrides: { model_provider: 'codex', model: 'default', sandbox_mode: 'workspace-write', approval_mode: 'full-auto' } } : {};
     return { ok: true, headers: new Headers(), json: async () => data };
   };
-  const bridge = makeBridge(state, file, { fetchImpl, invoke: (current, messages, signal) => invokeProvider(current, messages, signal, { resolve: () => ({ command: process.execPath, prefix: [fixture] }) }) });
+  const bridge = makeBridge(state, file, { fetchImpl, invoke: (current, messages, signal, options) => invokeProvider(current, messages, signal, { ...options, resolve: () => ({ command: process.execPath, prefix: [fixture] }) }) });
   await bridge.tick();
   expect(open(requests.find(item => item.url.endsWith('/messages')).body.content, key)).toBe('Confirmed local reply');
   expect(requests.at(-1).url).toContain('/responses/ack');
@@ -304,7 +369,7 @@ test('first-message password mismatch stays unread, records a useful error and i
   // Run an actual child process through the Codex adapter after repairing.
   const fixture = path.join(temporary, 'codex-fixture.js');
   fs.writeFileSync(fixture, `const fs=require('fs'); let prompt=''; process.stdin.setEncoding('utf8'); process.stdin.on('data', s=>prompt+=s); process.stdin.on('end',()=>{ if(!prompt.includes('Hello שלום') || !prompt.includes('Earlier conversation')) process.exit(2); fs.writeFileSync(process.argv[process.argv.indexOf('--output-last-message')+1], 'Reply שלום'); });`);
-  const bridge = makeBridge(fixed, file, { fetchImpl, invoke: (state, messages, signal) => invokeProvider(state, messages, signal, { resolve: () => ({ command: process.execPath, prefix: [fixture] }) }) });
+  const bridge = makeBridge(fixed, file, { fetchImpl, invoke: (state, messages, signal, options) => invokeProvider(state, messages, signal, { ...options, resolve: () => ({ command: process.execPath, prefix: [fixture] }) }) });
   await bridge.tick();
   const sent = calls.find(call => call.url.endsWith('/messages'));
   expect(await browser.decryptMessage(sent.body.content, browserKey)).toBe('Reply שלום');
@@ -312,6 +377,59 @@ test('first-message password mismatch stays unread, records a useful error and i
   expect(loadState(file).pending).toBeNull();
   expect(loadState(file).native.setupVerifiedAt).toBeDefined();
   expect(setupCheck(loadState(file), true)).toEqual({ status: 'verified' });
+});
+
+test('encryption repair explains that a waiting DM from another account needs no repair', async () => {
+  // The state an older runner left behind: it stopped on the DM and saved a repair hint.
+  const file = path.join(temporary, 'state.json');
+  const peerDm = { messageId: crypto.randomUUID(), fromAgentName: 'Other account agent', shared: true, encrypted: true, content: seal('hi', crypto.randomBytes(32).toString('base64')) };
+  saveState(file, { version: 1, baseUrl: 'https://example.com', agentName: 'Windows', token: 'token', key: crypto.randomBytes(32).toString('base64'),
+    native: { lastError: 'Cannot decrypt the incoming message. Use jetspace repair-encryption with this agent name.' }, pending: { phase: 'queued', kind: 'direct', id: peerDm.messageId, message: peerDm } });
+  const before = fs.readFileSync(file, 'utf8'), fetchImpl = jest.fn();
+  await expect(repairEncryption(file, { password: 'password' }, { fetchImpl })).rejects.toThrow(/another account.*no repair is needed.*Start this agent/s);
+  expect(fs.readFileSync(file, 'utf8')).toBe(before);
+  expect(fetchImpl).not.toHaveBeenCalled();
+  expect(setupCheck(loadState(file), false).status).not.toBe('password-mismatch');
+});
+
+test('a start after updating sets aside the peer DM an older runner stopped on, and clears its repair hint', async () => {
+  const saved = { password: process.env.GROUP_PASSWORD, salt: process.env.GROUP_SALT };
+  delete process.env.GROUP_PASSWORD; delete process.env.GROUP_SALT;
+  const log = jest.spyOn(console, 'log').mockImplementation(() => {});
+  const error = jest.spyOn(console, 'error').mockImplementation(() => {});
+  try {
+    const key = crypto.randomBytes(32).toString('base64');
+    const file = path.join(temporary, 'state.json');
+    const peerDm = { messageId: crypto.randomUUID(), fromAgent: crypto.randomUUID(), fromAgentName: 'Other account agent', shared: true, encrypted: true,
+      content: seal('test', crypto.randomBytes(32).toString('base64')), attachments: [] };
+    saveState(file, { version: 1, baseUrl: 'https://example.com', agentName: 'Windows', agentId: 'identity', token: 'scoped-token', key, history: {},
+      pending: { phase: 'queued', kind: 'direct', id: peerDm.messageId, message: peerDm },
+      native: { project: temporary, directory: temporary, providers: ['codex'], allowEdits: false, current: { model_provider: 'codex', sandbox_mode: 'read-only' },
+        lastError: 'Cannot decrypt the incoming message. Use jetspace repair-encryption with this agent name.' } });
+    const calls = [];
+    const fetchImpl = async (url, options) => {
+      calls.push({ url, body: options.body && JSON.parse(options.body) });
+      if (url.includes('/messages/direct/ack')) {
+        // Stop the runner the way jetspace stop does once the message is handled.
+        fs.writeFileSync(`${file}.stop`, JSON.parse(fs.readFileSync(`${file}.runtime`, 'utf8')).instance);
+      }
+      const data = url.includes('/config?') ? { agentId: 'identity', config: {} } : {};
+      return { ok: true, headers: new Headers(), json: async () => data };
+    };
+    const invoke = jest.fn();
+    await run(file, { fetchImpl, invoke, sharing: null });
+    expect(invoke).not.toHaveBeenCalled();
+    const notice = calls.find(call => call.url.endsWith('/messages'));
+    expect(open(notice.body.content, key)).toMatch(/could not be read.*keeps working/s);
+    expect(calls.find(call => call.url.includes('/messages/direct/ack')).body).toMatchObject({ messageId: peerDm.messageId });
+    const after = loadState(file);
+    expect(after.pending).toBeNull();
+    expect(after.native.lastError).toBeUndefined();
+  } finally {
+    log.mockRestore(); error.mockRestore();
+    if (saved.password !== undefined) process.env.GROUP_PASSWORD = saved.password;
+    if (saved.salt !== undefined) process.env.GROUP_SALT = saved.salt;
+  }
 });
 
 test.each(['running', 'uncertain', 'ready', 'delivered'])('encryption repair never changes a %s task or repeats its tools', async phase => {
@@ -352,7 +470,7 @@ test('private storage rejects junction-like symbolic links before reading or cre
 test('one-message provider overrides apply without changing the saved default', async () => {
   const state = { baseUrl: 'https://example.com', agentName: 'Windows', key: crypto.randomBytes(32).toString('base64'), token: 'token',
     native: { current: { model_provider: 'codex', model: 'default' } }, pending: { message: { runOverrides: { model_provider: 'claude', model: 'example-model' } } } };
-  const invoke = jest.fn(async (current) => { expect(current.native.current.model_provider).toBe('claude'); return 'Done'; });
+  const invoke = jest.fn(async (_state, _messages, _signal, { config }) => { expect(config.model_provider).toBe('claude'); expect(config.model).toBe('example-model'); return 'Done'; });
   const bridge = makeBridge(state, null, { invoke });
   await bridge.fetch('http://127.0.0.1:8642/v1/chat/completions', { body: JSON.stringify({ messages: [] }), signal: new AbortController().signal });
   expect(state.native.current).toEqual({ model_provider: 'codex', model: 'default' });
@@ -392,7 +510,7 @@ test('dashboard "default" provider maps to the agent local default instead of al
   expect(concreteProvider('claude', { defaultProvider: 'gemini' })).toBe('claude');
   const state = { baseUrl: 'https://example.com', agentName: 'Windows', key: crypto.randomBytes(32).toString('base64'), token: 'token',
     native: { providers: ['claude'], defaultProvider: 'claude', current: { model_provider: 'claude', model: 'default' } }, pending: { message: { runOverrides: { model_provider: 'default' } } } };
-  const invoke = jest.fn(async current => { expect(current.native.current.model_provider).toBe('claude'); return 'Done'; });
+  const invoke = jest.fn(async (_state, _messages, _signal, { config }) => { expect(config.model_provider).toBe('claude'); return 'Done'; });
   await makeBridge(state, null, { invoke }).fetch('http://127.0.0.1:8642/v1/chat/completions', { body: JSON.stringify({ messages: [] }), signal: new AbortController().signal });
   expect(invoke).toHaveBeenCalledTimes(1);
 });
@@ -401,4 +519,167 @@ test('providers installed by setup npm are found even when npm is not on PATH', 
   const js = path.win32.join('C:\\Users\\A Person\\AppData\\Roaming', 'npm', 'node_modules', '@google', 'gemini-cli', 'dist', 'index.js');
   expect(resolveProvider('gemini', { platform: 'win32', env: { PATH: 'C:\\Windows', APPDATA: 'C:\\Users\\A Person\\AppData\\Roaming' }, exists: file => file === js }))
     .toEqual({ command: process.execPath, prefix: [js] });
+});
+
+test('recoverPreLaunchFailure resets a pre-launch unrestricted execution error back to queued', () => {
+  const file = path.join(temporary, 'state.json');
+  const key = crypto.randomBytes(32).toString('base64');
+  fs.writeFileSync(`${file}.log`, 'Native provider failed: Unrestricted execution is not enabled by this Windows installation. Change agent settings to the approved workspace/default mode.\n');
+  const state = {
+    version: 1,
+    baseUrl: 'https://example.com',
+    agentName: 'onsd-n',
+    key,
+    token: 'token',
+    history: {},
+    pending: {
+      phase: 'uncertain',
+      kind: 'user',
+      id: 'msg-1',
+      message: {
+        messageId: 'msg-1',
+        encrypted: true,
+        content: seal('Hello', key),
+        runOverrides: { model_provider: 'codex', model: 'default', sandbox_mode: 'workspace-write', approval_mode: 'full-auto' }
+      }
+    },
+    native: {
+      project: temporary,
+      directory: temporary,
+      providers: ['codex'],
+      allowEdits: true,
+      lastError: 'The agent stopped after an error.',
+      current: { model_provider: 'codex', sandbox_mode: 'workspace-write', approval_mode: 'auto-edit' }
+    }
+  };
+  saveState(file, state);
+  expect(recoverPreLaunchFailure(file, state)).toBe(true);
+  const reloaded = loadState(file);
+  expect(reloaded.pending.phase).toBe('queued');
+  expect(reloaded.pending.message.runOverrides.approval_mode).toBe('auto-edit');
+  expect(reloaded.native.lastError).toBeUndefined();
+});
+
+test('Windows PowerShell scripts avoid module-only hashing and unzip commands', () => {
+  // Get-FileHash and Expand-Archive are module commands that users hit as
+  // "not recognized". The scripts use .NET directly instead.
+  const scripts = ['windows-cli.ps1', 'setup-windows.ps1'].map((name) => fs.readFileSync(path.join(__dirname, '../../scripts', name), 'utf8'));
+  for (const source of scripts) {
+    const code = source.split('\n').filter((line) => !line.trim().startsWith('#')).join('\n');
+    expect(code).not.toMatch(/Get-FileHash|Expand-Archive/);
+    expect(code).toMatch(/function Get-Sha256Hex/);
+  }
+});
+
+test('Windows scripts read ACLs through .NET, never the Get-Acl module command', () => {
+  // Reported: "The 'Get-Acl' command was found in the module
+  // 'Microsoft.PowerShell.Security', but the module could not be loaded" stopped
+  // jetspace update when Windows PowerShell inherited PowerShell 7 module paths.
+  const read = (name) => fs.readFileSync(path.join(__dirname, '../../scripts', name), 'utf8')
+    .split('\n').filter((line) => !/^\s*(#|\/\/)/.test(line)).join('\n');
+  for (const name of ['setup-windows.ps1', 'windows-cli.ps1', 'windows-agent-runner.js']) {
+    expect(read(name)).not.toMatch(/Get-Acl|Set-Acl/);
+  }
+  const setup = read('setup-windows.ps1');
+  expect(setup).toMatch(/\$Verified = \$Item\.GetAccessControl\(\)/);
+  expect(setup).toMatch(/\[IO\.FileSystemAclExtensions\]::GetAccessControl\(\$Item\)/);
+  expect(setup).toMatch(/GetAccessRules\(\$true, \$true, \[Security\.Principal\.SecurityIdentifier\]\)/);
+  // Setup drops PowerShell 7 module folders before its first module command.
+  const guard = setup.indexOf("if ($PSVersionTable.PSEdition -ne 'Core') {");
+  expect(guard).toBeGreaterThan(-1);
+  expect(guard).toBeLessThan(setup.indexOf('Set-PrivateAcl -Path $Root'));
+  const pattern = new RegExp(setup.match(/-notmatch '([^']+)'/)[1], 'i');
+  expect(pattern.test('C:\\Program Files\\PowerShell\\7\\Modules')).toBe(true);
+  expect(pattern.test('C:\\Users\\A\\Documents\\PowerShell\\Modules')).toBe(true);
+  expect(pattern.test('C:\\WINDOWS\\system32\\WindowsPowerShell\\v1.0\\Modules')).toBe(false);
+  expect(pattern.test('C:\\Users\\A\\Documents\\WindowsPowerShell\\Modules')).toBe(false);
+  expect(setup).toMatch(/\$env:PSModulePath = \$ModuleFolders -join ';'/);
+  // The update step starts setup with a clean module path and restores its own.
+  const cli = read('windows-cli.ps1');
+  const update = cli.slice(cli.indexOf("    'update' {"), cli.indexOf("    'refresh' {"));
+  const clear = update.indexOf("SetEnvironmentVariable('PSModulePath', $null, 'Process')");
+  expect(clear).toBeGreaterThan(-1);
+  expect(clear).toBeLessThan(update.indexOf('-File $Setup -NoCreate'));
+  expect(update).toMatch(/finally \{ \[Environment\]::SetEnvironmentVariable\('PSModulePath', \$ModulePath, 'Process'\) \}/);
+});
+
+test('Windows CLI explains what happens after setup without claiming autostart', () => {
+  // The runner starts detached; no Scheduled Task or Startup entry exists yet.
+  const source = fs.readFileSync(path.join(__dirname, '../../scripts/windows-cli.ps1'), 'utf8');
+  expect(source).not.toMatch(/while Windows is awake|runs automatically on startup/);
+  expect(source).toMatch(/does not start by itself when you sign in to Windows yet/);
+  expect(source).toMatch(/jetspace start \$\(\$Name\.Trim\(\)\)/);
+});
+
+test('jetspace refresh restarts only running agents and only after confirmation', () => {
+  const source = fs.readFileSync(path.join(__dirname, '../../scripts/windows-cli.ps1'), 'utf8');
+  expect(source).toMatch(/'refresh'\)\]/);
+  const block = source.slice(source.indexOf("    'refresh' {"), source.indexOf("    'send' {"));
+  expect(block).toMatch(/\$Parts\[1\] -eq 'running'/);
+  expect(block).toMatch(/Read-Host 'Refresh now\? \[y\/N\]'/);
+  // The restart must come after the confirmation check, never before it.
+  expect(block.indexOf('Read-Host')).toBeLessThan(block.indexOf('$Runner restart $Agent'));
+  expect(block).toMatch(/Get-JetspaceUpdate/);
+});
+
+test('native Windows agents report their own Codex model roster and version to the server', async () => {
+  const { syncCodexModels } = require('../../scripts/windows-agent-runner');
+  const resolve = () => ({ command: 'C:\\Users\\A Person\\AppData\\Roaming\\npm\\codex.exe', prefix: [] });
+  const roster = JSON.stringify({ models: [
+    { slug: 'gpt-6.2-sol', display_name: 'GPT-6.2 Sol', visibility: 'list' },
+    { slug: 'hidden-one', visibility: 'hide' },
+    { slug: 'bad value with spaces', visibility: 'list' }
+  ] });
+  const calls = [];
+  const capture = async (command, args) => {
+    calls.push(args.join(' '));
+    return args[0] === '--version' ? 'codex-cli 0.170.2\n' : roster;
+  };
+  const posted = [];
+  const bridge = { api: async (route, body) => { posted.push({ route, body }); return {}; } };
+  const ok = await syncCodexModels({ token: 't' }, { resolve, capture, bridgeFor: () => bridge });
+  expect(ok).toBe(true);
+  expect(calls).toEqual(['--version', 'debug models']);
+  expect(posted).toEqual([{ route: '/models/sync', body: {
+    provider: 'codex', source: 'cli', clientVersion: '0.170.2',
+    models: [{ value: 'gpt-6.2-sol', label: 'GPT-6.2 Sol' }]
+  } }]);
+});
+
+test('Codex model sync is skipped without a version and never throws', async () => {
+  const { syncCodexModels } = require('../../scripts/windows-agent-runner');
+  const resolve = () => ({ command: 'codex.exe', prefix: [] });
+  const posted = [];
+  const bridge = { api: async (route, body) => { posted.push(body); } };
+  expect(await syncCodexModels({}, { resolve, capture: async () => 'not a version', bridgeFor: () => bridge })).toBe(false);
+  expect(await syncCodexModels({}, { resolve, capture: async () => { throw new Error('boom'); }, bridgeFor: () => bridge })).toBe(false);
+  expect(await syncCodexModels({}, { resolve: () => { throw new Error('missing'); }, capture: async () => '', bridgeFor: () => bridge })).toBe(false);
+  expect(posted).toEqual([]);
+});
+
+test('Claude Code is found in the native Windows install folder when PATH is stale', () => {
+  const exe = 'C:\\Users\\A Person\\.local\\bin\\claude.exe';
+  const resolved = resolveProvider('claude', { platform: 'win32', env: { PATH: 'C:\\Windows', USERPROFILE: 'C:\\Users\\A Person' }, exists: file => file === exe });
+  expect(resolved).toEqual({ command: exe, prefix: [] });
+});
+
+test('replies to other agents may carry project images only for agents allowed to edit files, never from hidden folders', () => {
+  const { makeBridge } = require('../../scripts/windows-agent-runner');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'win-reply-images-'));
+  try {
+    const project = path.join(root, 'project');
+    fs.mkdirSync(path.join(project, 'images'), { recursive: true });
+    fs.mkdirSync(path.join(project, '.git'));
+    const directory = path.join(project, 'runner-store');
+    fs.mkdirSync(directory);
+    for (const file of ['images/photo.jpg', '.git/hidden.jpg', 'runner-store/inside.jpg']) fs.writeFileSync(path.join(project, file), 'jpg');
+    const native = (allowEdits, current) => ({ native: { current, providers: ['codex'], allowEdits, directory, project }, agentName: 'A', key: crypto.randomBytes(32).toString('base64'), history: {} });
+    const writer = makeBridge(native(true, { model_provider: 'codex', sandbox_mode: 'workspace-write' }), null);
+    expect(writer.replyFileRoots).toEqual([project]);
+    expect(() => writer.replyFileGuard(path.join(project, 'images/photo.jpg'))).not.toThrow();
+    expect(() => writer.replyFileGuard(path.join(project, '.git/hidden.jpg'))).toThrow('hidden or protected');
+    expect(() => writer.replyFileGuard(path.join(project, 'runner-store/inside.jpg'))).toThrow('hidden or protected');
+    expect(makeBridge(native(false, { model_provider: 'codex', sandbox_mode: 'workspace-write' }), null).replyFileRoots).toEqual([]);
+    expect(makeBridge(native(true, { model_provider: 'codex', sandbox_mode: 'read-only' }), null).replyFileRoots).toEqual([]);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });

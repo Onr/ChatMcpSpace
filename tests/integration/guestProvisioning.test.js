@@ -106,6 +106,10 @@ async function setup() {
   await fixture.query(fs.readFileSync(path.join(__dirname, '../../src/db/migrations/064_add_sharing_switch.sql'), 'utf8'));
   await fixture.query(fs.readFileSync(path.join(__dirname, '../../src/db/migrations/065_guest_approval_and_limits.sql'), 'utf8'));
   await fixture.query(fs.readFileSync(path.join(__dirname, '../../src/db/migrations/066_guest_link_requests.sql'), 'utf8'));
+  await fixture.query(fs.readFileSync(path.join(__dirname, '../../src/db/migrations/070_guest_link_keys.sql'), 'utf8'));
+  // pg-mem lacks ALTER TABLE IF EXISTS; the guest table exists in this fixture.
+  await fixture.query(fs.readFileSync(path.join(__dirname, '../../src/db/migrations/071_shared_history_visibility.sql'), 'utf8')
+    .replace('ALTER TABLE IF EXISTS', 'ALTER TABLE'));
   if (process.env.SHARED_TEST_DATABASE_URL) for (const file of ['048_enforce_guest_room_relationships.sql', '049_retain_guest_history_attribution.sql']) {
     await fixture.query(fs.readFileSync(path.join(__dirname, '../../src/db/migrations', file), 'utf8'));
   }
@@ -417,4 +421,160 @@ test('common-room rotation retains account and guest keys, excludes removed gues
     envelopes: third.map(({ roomId: _room, ...envelope }) => envelope) };
   await expect(service.provision(owner.userId, roomId, { ...body, envelopes: body.envelopes.filter(item => item.principal !== `guest:${second.id}`) })).rejects.toMatchObject({ status: 409 });
   await expect(service.provision(owner.userId, roomId, body)).resolves.toEqual({ keyVersion: 3 });
+});
+
+// Links that carry a key secret let people join while the owner is away. The
+// server only ever sees sealed (encrypted) keys and the hashed link secret.
+async function linkKeyShare({ autoAdmit = true, password } = {}) {
+  global.SharedCrypto = C;
+  const L = require('../../public/js/guest-link-keys');
+  const created = await request(app).post('/owner/guest-shares').send({
+    agentIds: [agents[0]], roomMode: 'common', autoAdmit, ...(password ? { password } : {})
+  });
+  expect(created.status).toBe(200);
+  const roomId = (await fixture.query('SELECT room_id FROM guest_share_agents WHERE share_id=$1', [created.body.shareId])).rows[0].room_id;
+  const roomKey = await C.newKey();
+  await fixture.query(`INSERT INTO shared_key_envelopes(conversation_id,key_version,principal,wrapped_key)
+    VALUES($1,1,$2,$3),($1,1,$4,$5)`, [roomId, `user:${owner.userId}`, await C.wrap(roomKey, identities.owner.publicKey),
+    `agent:${agents[0]}`, await C.wrap(roomKey, identities.first.publicKey)]);
+  const keySecret = L.newKeySecret();
+  const accountKey = await C.newKey();
+  const url = L.linkUrl('https://chat.example', created.body.linkSecret, keySecret);
+  return { L, created, roomId, roomKey, keySecret, accountKey, url, shareId: created.body.shareId };
+}
+
+function guestClient(cookies, csrfToken) {
+  return async (pathName, { method = 'GET', body } = {}) => {
+    let call = request(app)[method.toLowerCase()]('/guest' + pathName).set('Cookie', cookies);
+    if (method !== 'GET') call = call.set('x-guest-csrf', csrfToken).send(body || {});
+    const response = await call;
+    if (response.status >= 400) throw Object.assign(new Error(response.body?.error?.message || 'failed'), { status: response.status });
+    return response.body;
+  };
+}
+
+test('a full link with password lets a guest join and read keys without the owner online', async () => {
+  const { L, roomId, roomKey, keySecret, accountKey, url, shareId, created } = await linkKeyShare({ password: 'sun123' });
+  expect(L.parseFragment(new URL(url).hash)).toEqual({ linkSecret: created.body.linkSecret, keySecret });
+  const stored = await request(app).put(`/owner/guest-shares/${shareId}/link-keys`).send({
+    conversationId: roomId,
+    keys: await L.sealRoomKeys(keySecret, shareId, roomId, new Map([[1, roomKey]])),
+    linkVault: await L.sealVault(accountKey, shareId, url)
+  });
+  expect(stored.status).toBe(200);
+  expect(stored.body).toEqual({ sealedVersions: [1], requiredVersions: [1], ready: true });
+  // Server never stores the key secret or the plain link.
+  const dump = JSON.stringify((await fixture.query('SELECT * FROM guest_share_sealed_keys')).rows) +
+    JSON.stringify((await fixture.query('SELECT link_vault FROM guest_shares WHERE share_id=$1', [shareId])).rows);
+  expect(dump).not.toContain(keySecret);
+  expect(dump).not.toContain(created.body.linkSecret);
+  const listed = (await request(app).get('/owner/guest-shares')).body.find(item => item.shareId === shareId);
+  expect(listed).toEqual(expect.objectContaining({ auto_admit: true, hasPassword: true }));
+  expect(await L.openVault(accountKey, shareId, listed.link_vault)).toBe(url);
+
+  const wrongPassword = await request(app).post('/guest/unlock').send({ linkSecret: created.body.linkSecret, displayName: 'Dana', password: 'nope99' });
+  expect(wrongPassword.status).not.toBe(200);
+  const unlocked = await request(app).post('/guest/unlock').send({ linkSecret: created.body.linkSecret, displayName: 'Dana', password: 'sun123' });
+  expect(unlocked.status).toBe(200);
+  const cookies = unlocked.headers['set-cookie'];
+  const call = guestClient(cookies, unlocked.body.csrfToken);
+  await call('/identity', { method: 'PUT', body: { publicKey: identities.guest.publicKey } });
+  const before = await call('/workspace');
+  expect(before.rooms).toEqual([expect.objectContaining({ roomId, status: 'pending', keyReady: false })]);
+
+  const result = await L.joinRooms({ keySecret, shareId, rooms: before.rooms, publicKey: identities.guest.publicKey, request: call });
+  expect(result).toEqual({ joined: 1, waiting: 0 });
+  const after = await call('/workspace');
+  expect(after.rooms).toEqual([expect.objectContaining({ roomId, status: 'active', keyReady: true })]);
+  const envelope = (await fixture.query('SELECT wrapped_key FROM shared_key_envelopes WHERE conversation_id=$1 AND principal=$2',
+    [roomId, `guest:${unlocked.body.guest.guestId}`])).rows[0];
+  const opened = await C.unwrap(envelope.wrapped_key, identities.guest.pair.privateKey);
+  const raw = key => crypto.subtle.exportKey('raw', key).then(bytes => Buffer.from(bytes).toString('hex'));
+  expect(await raw(opened)).toBe(await raw(roomKey));
+  // Joining twice is harmless.
+  await expect(call(`/rooms/${roomId}/join`, { method: 'POST', body: { envelopes: [] } })).resolves.toEqual({ status: 'active' });
+
+  // A wrong key secret cannot open the sealed keys.
+  const sealed = await call(`/rooms/${roomId}/link-keys`);
+  await expect(L.openRoomKey(L.newKeySecret(), shareId, roomId, 1, sealed.sealedKeys[0].sealedKey)).rejects.toBeTruthy();
+
+  // Replacing the link deletes the sealed keys and the saved link.
+  const replaced = await request(app).patch(`/owner/guest-shares/${shareId}`).send({ replaceLink: true });
+  expect(replaced.status).toBe(200);
+  expect((await fixture.query('SELECT COUNT(*)::int AS count FROM guest_share_sealed_keys WHERE share_id=$1', [shareId])).rows[0].count).toBe(0);
+  expect((await fixture.query('SELECT link_vault FROM guest_shares WHERE share_id=$1', [shareId])).rows[0].link_vault).toBeNull();
+});
+
+test('a guest who joins while history is hidden only sees messages from after they joined', async () => {
+  const { L, roomId, roomKey, keySecret, shareId, created } = await linkKeyShare();
+  await request(app).put(`/owner/guest-shares/${shareId}/link-keys`).send({
+    conversationId: roomId, keys: await L.sealRoomKeys(keySecret, shareId, roomId, new Map([[1, roomKey]]))
+  });
+  const ownerMessage = async text => {
+    const id = uid();
+    await fixture.query(`INSERT INTO shared_messages(id,conversation_id,sender_user_id,kind,payload,key_version)
+      VALUES($1,$2,$3,'message',$4,1)`, [id, roomId, owner.userId, JSON.stringify(await C.encrypt(roomKey, { text }, `${roomId}:1`))]);
+    return id;
+  };
+  const early = await ownerMessage('Before the guest arrived');
+  const hidden = await request(app).put(`/owner/${roomId}/sharing`).send({ shareHistory: false });
+  expect(hidden.status).toBe(200);
+  expect(hidden.body).toMatchObject({ shareHistory: false });
+  const unlocked = await request(app).post('/guest/unlock').send({ linkSecret: created.body.linkSecret, displayName: 'Eli' });
+  expect(unlocked.status).toBe(200);
+  const call = guestClient(unlocked.headers['set-cookie'], unlocked.body.csrfToken);
+  await call('/identity', { method: 'PUT', body: { publicKey: identities.guest.publicKey } });
+  const rooms = (await call('/workspace')).rooms;
+  await L.joinRooms({ keySecret, shareId, rooms, publicKey: identities.guest.publicKey, request: call });
+  const late = await ownerMessage('After the guest arrived');
+  const seen = async () => (await call(`/rooms/${roomId}/messages?after=0`)).map(row => row.id);
+  expect(await seen()).toContain(late);
+  expect(await seen()).not.toContain(early);
+  expect((await call(`/rooms/${roomId}`)).room).toMatchObject({ historyFromJoin: true });
+  // Turning history back on shows the earlier message again.
+  await request(app).put(`/owner/${roomId}/sharing`).send({ shareHistory: true });
+  expect(await seen()).toEqual(expect.arrayContaining([early, late]));
+});
+
+test('link self-join fails closed without approval mode, missing versions, rotation, or outside rooms', async () => {
+  const approval = await linkKeyShare({ autoAdmit: false });
+  await request(app).put(`/owner/guest-shares/${approval.shareId}/link-keys`).send({
+    conversationId: approval.roomId, keys: await approval.L.sealRoomKeys(approval.keySecret, approval.shareId, approval.roomId, new Map([[1, approval.roomKey]]))
+  }).expect(200);
+  const unlocked = await request(app).post('/guest/unlock').send({ linkSecret: approval.created.body.linkSecret, displayName: 'Eli' });
+  const call = guestClient(unlocked.headers['set-cookie'], unlocked.body.csrfToken);
+  await call('/identity', { method: 'PUT', body: { publicKey: identities.guest.publicKey } });
+  const rooms = (await call('/workspace')).rooms;
+  expect(await approval.L.joinRooms({ keySecret: approval.keySecret, shareId: approval.shareId, rooms, publicKey: identities.guest.publicKey, request: call }))
+    .toEqual({ joined: 0, waiting: 0 });
+  // An approval link never hands out its sealed keys.
+  expect((await call(`/rooms/${approval.roomId}/link-keys`)).sealedKeys).toEqual([]);
+  const forged = [{ keyVersion: 1, wrappedKey: await C.wrap(approval.roomKey, identities.guest.publicKey) }];
+  await expect(call(`/rooms/${approval.roomId}/join`, { method: 'POST', body: { envelopes: forged } })).rejects.toMatchObject({ status: 403 });
+  expect((await call('/workspace')).rooms[0].status).toBe('pending');
+
+  const open = await linkKeyShare();
+  const openUnlock = await request(app).post('/guest/unlock').send({ linkSecret: open.created.body.linkSecret, displayName: 'Fay' });
+  const openCall = guestClient(openUnlock.headers['set-cookie'], openUnlock.body.csrfToken);
+  await openCall('/identity', { method: 'PUT', body: { publicKey: identities.guest.publicKey } });
+  const openRooms = (await openCall('/workspace')).rooms;
+  const envelopes = [{ keyVersion: 1, wrappedKey: await C.wrap(open.roomKey, identities.guest.publicKey) }];
+  // No sealed keys yet: the owner has not finished making the link.
+  await expect(openCall(`/rooms/${open.roomId}/join`, { method: 'POST', body: { envelopes } })).rejects.toMatchObject({ status: 409 });
+  expect(await open.L.joinRooms({ keySecret: open.keySecret, shareId: open.shareId, rooms: openRooms, publicKey: identities.guest.publicKey, request: openCall }))
+    .toEqual({ joined: 0, waiting: 1 });
+  await request(app).put(`/owner/guest-shares/${open.shareId}/link-keys`).send({
+    conversationId: open.roomId, keys: await open.L.sealRoomKeys(open.keySecret, open.shareId, open.roomId, new Map([[1, open.roomKey]]))
+  }).expect(200);
+  await fixture.query('UPDATE shared_conversations SET rotation_required=TRUE WHERE id=$1', [open.roomId]);
+  await expect(openCall(`/rooms/${open.roomId}/join`, { method: 'POST', body: { envelopes } })).rejects.toMatchObject({ status: 409 });
+  await fixture.query('UPDATE shared_conversations SET rotation_required=FALSE WHERE id=$1', [open.roomId]);
+  await expect(openCall(`/rooms/${open.roomId}/join`, { method: 'POST', body: { envelopes: [{ keyVersion: 2, wrappedKey: envelopes[0].wrappedKey }] } }))
+    .rejects.toMatchObject({ status: 400 });
+  await expect(openCall(`/rooms/${approval.roomId}/join`, { method: 'POST', body: { envelopes } })).rejects.toMatchObject({ status: 404 });
+  // Owners cannot store link keys for a room outside the share, or as another user.
+  await request(app).put(`/owner/guest-shares/${open.shareId}/link-keys`).send({ conversationId: approval.roomId, keys: [] }).expect(404);
+  await request(app).put(`/owner/guest-shares/${open.shareId}/link-keys`).set('x-test-user', outsider.userId)
+    .send({ conversationId: open.roomId, keys: [] }).expect(404);
+  await expect(openCall(`/rooms/${open.roomId}/join`, { method: 'POST', body: { envelopes } })).resolves.toEqual({ status: 'active' });
 });

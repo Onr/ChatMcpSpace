@@ -6,13 +6,46 @@ const path = require('path');
 const crypto = require('crypto');
 const { spawn, spawnSync } = require('child_process');
 const { setTimeout: sleep } = require('timers/promises');
-const { Bridge, endpoint, seal, open, loadState, saveState, acquireLock } = require('./external-agent-bridge');
+const { Bridge, readStableFile, endpoint, seal, open, loadState, saveState, acquireLock } = require('./external-agent-bridge');
 const PACKAGES = {
   codex: '@openai/codex/bin/codex.js',
   claude: '@anthropic-ai/claude-code/cli.js',
   gemini: '@google/gemini-cli/dist/index.js'
 };
 const NPM_PACKAGES = { codex: '@openai/codex', claude: '@anthropic-ai/claude-code', gemini: '@google/gemini-cli' };
+// Codex lists models per ChatGPT account. Without this, the server keeps whatever
+// a Linux runner last reported for the account, so a native Windows agent would
+// show that older roster. The runner reports its own CLI's roster and version;
+// the server ignores unversioned or older reports. Best effort: never throws.
+function runCapture(command, args, timeout) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(command, args, { windowsHide: true, shell: false, stdio: ['ignore', 'pipe', 'ignore'] });
+    let output = '', size = 0, timedOut = false;
+    const timer = setTimeout(() => { timedOut = true; child.kill(); }, timeout);
+    child.stdout.on('data', bytes => { size += bytes.length; if (size > 4 * 1024 * 1024) child.kill(); else output += bytes.toString('utf8'); });
+    child.once('error', error => { clearTimeout(timer); reject(error); });
+    child.once('close', code => { clearTimeout(timer); if (code === 0 && !timedOut) resolve(output); else reject(new Error('Codex did not report its metadata.')); });
+  });
+}
+async function syncCodexModels(state, { resolve = resolveProvider, capture = runCapture, bridgeFor = bridgeState => makeBridge(bridgeState, null) } = {}) {
+  try {
+    if (!availableProviders(resolve).includes('codex')) return false;
+    const exe = resolve('codex');
+    const version = (await capture(exe.command, [...exe.prefix, '--version'], 15000)).match(/(\d+\.\d+\.\d+)/);
+    if (!version) return false;
+    const data = JSON.parse(await capture(exe.command, [...exe.prefix, 'debug', 'models'], 20000));
+    const models = (data.models || data.data || [])
+      .filter(row => !row.visibility || row.visibility === 'list')
+      .map(row => ({ value: row.slug || row.id, label: row.display_name || row.displayName || row.name || row.label || row.slug || row.id }))
+      .filter(row => typeof row.value === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9._:/@\[\]-]{0,119}$/.test(row.value))
+      .slice(0, 200);
+    if (!models.length) return false;
+    await bridgeFor(state).api('/models/sync', { provider: 'codex', models, source: 'cli', clientVersion: version[1] });
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
 function networkFlags({ supported = process.allowedNodeEnvironmentFlags, active = process.execArgv, env = process.env } = {}) {
   const flags = ['--use-system-ca'];
   if (Object.entries(env).some(([name, value]) => /^https?_proxy$/i.test(name) && value)) flags.push('--use-env-proxy');
@@ -58,7 +91,8 @@ function psQuote(value) { return "'" + String(value).replace(/'/g, "''") + "'"; 
 function powershell(script, { env = process.env, spawnSyncImpl = spawnSync } = {}) {
   const exe = path.win32.join(env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
   // PowerShell 7 only fixes module paths for direct powershell.exe children.
-  // Through Node, 5.1 inherits incompatible PS7 modules and Get-Acl cannot load.
+  // Through Node, 5.1 inherits incompatible PS7 modules and Get-Acl cannot load
+  // (the check below reads the ACL through .NET, so it needs no module at all).
   // Let Windows PowerShell construct its own defaults, without changing ours.
   const childEnv = { ...env };
   for (const name of Object.keys(childEnv)) {
@@ -70,7 +104,7 @@ function powershell(script, { env = process.env, spawnSyncImpl = spawnSync } = {
 }
 function verifyPrivateDirectory(directory, requireProtected = true, options = {}) {
   if ((options.platform || process.platform) !== 'win32') throw new Error('This runtime requires native Windows.');
-  powershell(`$ErrorActionPreference='Stop'; $p=${psQuote(directory)}; $sid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value; $item=Get-Item -LiteralPath $p -Force; if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Reparse point' }; $acl=Get-Acl -LiteralPath $p; ${requireProtected ? "if (-not $acl.AreAccessRulesProtected) { throw 'Inherited ACL' };" : ''} foreach ($rule in $acl.Access) { if ($rule.AccessControlType -eq 'Allow' -and $rule.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value -notin @($sid,'S-1-5-18')) { throw 'Public ACL' } }`, options);
+  powershell(`$ErrorActionPreference='Stop'; $p=${psQuote(directory)}; $sid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value; $item=Get-Item -LiteralPath $p -Force; if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Reparse point' }; $acl=$item.GetAccessControl(); ${requireProtected ? "if (-not $acl.AreAccessRulesProtected) { throw 'Inherited ACL' };" : ''} foreach ($rule in $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) { if ($rule.AccessControlType -eq 'Allow' -and $rule.IdentityReference.Value -notin @($sid,'S-1-5-18')) { throw 'Public ACL' } }`, options);
 }
 function assertStorePath(root, file) {
   const relative = path.relative(root, file);
@@ -92,6 +126,9 @@ function resolveProvider(provider, { env = process.env, exists = fs.existsSync, 
   const paths = String(env.PATH || env.Path || '').split(platform === 'win32' ? ';' : path.delimiter).filter(Boolean);
   // npm's global folder is not on PATH when Node.js came from setup's portable build.
   if (env.APPDATA) paths.push(pathsForPlatform.join(env.APPDATA, 'npm'));
+  // Claude Code's native Windows installer puts claude.exe here; an already-open
+  // PowerShell often does not have it on PATH yet.
+  if (platform === 'win32' && env.USERPROFILE) paths.push(pathsForPlatform.join(env.USERPROFILE, '.local', 'bin'));
   for (const entry of paths) {
     const directory = entry.trim().replace(/^"(.*)"$/, '$1');
     // Prefer a native executable; execute npm's JavaScript entrypoint with Node,
@@ -119,7 +156,7 @@ function diagnose(root, { resolve = resolveProvider, verify = verifyPrivateDirec
     catch (_) { checks.push({ label, ok: false }); }
   };
   check('Private installation permissions', () => verify(root));
-  for (const name of ['windows-cli.ps1', 'windows-agent-runner.js', 'external-agent-bridge.js', 'installation.json']) {
+  for (const name of ['windows-cli.ps1', 'windows-agent-runner.js', 'external-agent-bridge.js', 'shared-runner.js', 'installation.json']) {
     check(`Installed ${name}`, () => {
       const file = path.join(root, name);
       assertStorePath(root, file);
@@ -162,12 +199,30 @@ function providerArgs(provider, config, local, resultFile) {
   }
   return args;
 }
-function safeProviderEnv(env = process.env) {
+// GROUP_PASSWORD/GROUP_SALT unlock DMs with other accounts' agents. The
+// runner needs them; the AI provider never does, and a peer could ask it to
+// print its environment.
+function safeProviderEnv(env = process.env, { keepGroupKey = false } = {}) {
   const clean = { ...env };
   for (const name of Object.keys(clean)) {
     if (/^(CHATSPACE_|JETSPACE_|USER_PASSWORD$|ENCRYPTION_|API_BASE$|API_KEY$)/i.test(name)) delete clean[name];
+    else if (!keepGroupKey && /^GROUP_(PASSWORD|SALT)$/i.test(name)) delete clean[name];
   }
   return clean;
+}
+// setx saves GROUP_PASSWORD/GROUP_SALT for windows opened later, so a
+// PowerShell window that was already open (or restarted an agent after an
+// update) starts the runner without them. Fill a missing pair from the saved
+// user values. Only the runner uses them; safeProviderEnv strips them for the AI.
+function withSavedGroupKey(env = process.env, { platform = process.platform, run = powershell } = {}) {
+  if (platform !== 'win32' || (env.GROUP_PASSWORD && env.GROUP_SALT)) return env;
+  let saved;
+  try {
+    saved = run("$ErrorActionPreference='Stop'; ('GROUP_PASSWORD','GROUP_SALT' | ForEach-Object { $v=[Environment]::GetEnvironmentVariable($_, 'User'); if ($v) { [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($v)) } else { '-' } }) -join ' '", { env });
+  } catch (_) { return env; }
+  const [password, salt] = String(saved || '').trim().split(' ').map(value => value && value !== '-' ? Buffer.from(value, 'base64').toString('utf8') : '');
+  if (!password || !salt) return env;
+  return { ...env, GROUP_PASSWORD: password, GROUP_SALT: salt };
 }
 async function terminateTree(child, { platform = process.platform, spawnImpl = spawn } = {}) {
   if (!child || child.exitCode !== null || !child.pid) return;
@@ -179,14 +234,40 @@ async function terminateTree(child, { platform = process.platform, spawnImpl = s
     });
   } else child.kill('SIGKILL'); // portable fixture tests; production requires Windows
 }
-async function invokeProvider(state, messages, signal, { spawnImpl = spawn, resolve = resolveProvider, terminate = terminateTree } = {}) {
+const PRIVATE_SUFFIX = '\n\nNative Windows agent: complete the task with your installed tools and current permissions. Return your final answer as text; the runner delivers it to the correct conversation. Do not read Jetspace credential storage. Chief of Staff spawning and automatic runner updates are unavailable in this native runtime.';
+const SHARED_SUFFIX = '\n\nNative Windows agent in a shared conversation: complete the task with your installed tools and current permissions, then return only the JSON reply format described above, as a single JSON object with no other text or code blocks. Do not read Jetspace credential storage.';
+const PROJECT_IMAGE_NOTE = ' To send an image that already exists in the project, do not copy it: list its path relative to the project folder in "files", with forward slashes (for example "images/photo.jpg"), and it is attached for you. Only PNG, JPEG, GIF, WebP and BMP images up to 20 MB can be sent this way, never files in hidden folders such as .git. At most 10 files per reply.';
+function sharedSuffix(folder) {
+  return SHARED_SUFFIX + (folder
+    ? ` To attach a file you create, save it directly in ${folder} (no subfolders, links or shortcuts), then list its absolute path in "files". Created files saved anywhere else are not sent.${PROJECT_IMAGE_NOTE} If a requested file still cannot be attached, leave it out of "files" and say so in the reply text.`
+    : ' This turn cannot create files for shared replies: leave "files" empty and put the result in the reply text.');
+}
+// Applies a run's provider/model/permission choice to the local ceiling saved
+// at setup. Private overrides and shared-room settings both pass through here,
+// so neither can widen what this computer approved. providerArgs still checks
+// the result and refuses anything left outside the ceiling.
+function nativeRunConfig(local, base, overrides = {}) {
+  const config = { ...base };
+  for (const key of ['model_provider', 'model', 'approval_mode', 'sandbox_mode']) {
+    if (overrides?.[key] !== undefined && overrides[key] !== null) config[key] = overrides[key];
+  }
+  config.model_provider = concreteProvider(config.model_provider, local);
+  if (!local.allowEdits && config.sandbox_mode === 'workspace-write') config.sandbox_mode = 'read-only';
+  if (['full-auto', 'bypassPermissions'].includes(config.approval_mode) &&
+      (config.model_provider !== 'codex' || !local.allowEdits || config.approval_mode === 'bypassPermissions')) {
+    config.approval_mode = local.allowEdits ? 'auto-edit' : 'suggest';
+  }
+  return config;
+}
+async function invokeProvider(state, messages, signal, { spawnImpl = spawn, resolve = resolveProvider, terminate = terminateTree, config, shared = false, sharedFolder = null } = {}) {
   const local = state.native;
-  const provider = local.current.model_provider;
+  const current = config || local.current;
+  const provider = current.model_provider;
   const executable = resolve(provider);
   const resultFile = path.join(local.directory, `result-${crypto.randomUUID()}.txt`);
-  const args = [...executable.prefix, ...providerArgs(provider, local.current, local, resultFile)];
+  const args = [...executable.prefix, ...providerArgs(provider, current, local, resultFile)];
   const prompt = messages.map(message => `${message.role.toUpperCase()}:\n${typeof message.content === 'string' ? message.content : message.content.filter(part => part.type === 'text').map(part => part.text).join('\n')}`).join('\n\n') +
-    '\n\nNative Windows agent: complete the task with your installed tools and current permissions. Return your final answer as text; the runner delivers it to the correct conversation. Do not read Jetspace credential storage. Chief of Staff spawning, shared rooms and automatic runner updates are unavailable in this native runtime.';
+    (shared ? sharedSuffix(sharedFolder) : PRIVATE_SUFFIX);
   try {
     return await new Promise((resolveRun, rejectRun) => {
       if (signal?.aborted) return rejectRun(new Error('Provider invocation cancelled.'));
@@ -210,7 +291,7 @@ async function invokeProvider(state, messages, signal, { spawnImpl = spawn, reso
           try { if (fs.statSync(resultFile).size > 60000) throw new Error('Reply exceeds 60 KB.'); output = fs.readFileSync(resultFile, 'utf8'); }
           catch (error) { return rejectRun(new Error(`Codex did not save a usable final reply: ${error.message}`)); }
         }
-        if (!output.trim()) return rejectRun(new Error('Provider returned no final text.'));
+        if (!output.trim()) return rejectRun(Object.assign(new Error('Provider returned no final text.'), { code: 'EMPTY_PROVIDER_RESPONSE' }));
         resolveRun(output.trim());
       });
       child.stdin.end(prompt, 'utf8');
@@ -218,7 +299,18 @@ async function invokeProvider(state, messages, signal, { spawnImpl = spawn, reso
   } finally { try { fs.unlinkSync(resultFile); } catch (_) {} }
 }
 function makeBridge(state, file, { fetchImpl = global.fetch, invoke = invokeProvider } = {}) {
-  const bridge = new Bridge(state, { file, runtimeUrl: 'http://127.0.0.1:8642/v1', runtimeKey: 'native-local', timeoutMs: 3600000, sharedFiles: true });
+  // Agents allowed to edit files may send existing project images with replies
+  // to other agents, by path; the runner reads and uploads them. Read-only
+  // agents send text only, as in shared chats.
+  const local = state.native;
+  let imageRoots = [];
+  try { if (local?.project && canWriteSharedFiles(local, nativeRunConfig(local, local.current || {}))) imageRoots = [local.project]; } catch (_) { /* Text only. */ }
+  const bridge = new Bridge(state, { file, runtimeUrl: 'http://127.0.0.1:8642/v1', runtimeKey: 'native-local', timeoutMs: 3600000, sharedFiles: true,
+    replyFileRoots: imageRoots, replyFileGuard: (filePath, pending) => {
+      const config = nativeRunConfig(local, local.current, pending?.message?.runOverrides);
+      if (!canWriteSharedFiles(local, config)) throw new Error('this turn is read-only');
+      checkProjectImage(filePath, local.project, [local.directory]);
+    } });
   const acknowledge = bridge.acknowledge.bind(bridge);
   bridge.acknowledge = async pending => {
     await acknowledge(pending);
@@ -249,22 +341,15 @@ function makeBridge(state, file, { fetchImpl = global.fetch, invoke = invokeProv
   bridge.fetch = async (url, options) => {
     if (url === 'http://127.0.0.1:8642/v1/chat/completions') {
       const request = JSON.parse(options.body);
-      const original = state.native?.current;
-      if (state.native && state.pending?.message?.runOverrides) {
-        const overrides = state.pending.message.runOverrides;
-        state.native.current = { ...original };
-        for (const key of ['model_provider', 'model', 'approval_mode', 'sandbox_mode']) {
-          if (overrides[key] !== undefined) state.native.current[key] = overrides[key];
-        }
-        state.native.current.model_provider = concreteProvider(state.native.current.model_provider, state.native);
-      }
+      const overrides = state.pending?.message?.runOverrides;
+      const config = state.native && overrides ? nativeRunConfig(state.native, state.native.current, overrides) : undefined;
       try {
-        const content = await invoke(state, request.messages, options.signal);
+        const content = await invoke(state, request.messages, options.signal, config ? { config } : {});
         return { ok: true, json: async () => ({ choices: [{ message: { content } }] }) };
       } catch (error) {
         console.error(`Native provider failed: ${error.message}`);
         throw error;
-      } finally { if (state.native) state.native.current = original; }
+      }
     }
     try { return await networkRequest(url, options, fetchImpl); }
     catch (error) {
@@ -275,6 +360,256 @@ function makeBridge(state, file, { fetchImpl = global.fetch, invoke = invokeProv
     }
   };
   return bridge;
+}
+// Sharing reuses the published shared runner, the same bundle Linux agents
+// download, inside this process. Its provider step is replaced by the native
+// invoke above, so no Bash, process groups or .cmd shims are involved. Older
+// installations without the bundle keep working with private chats only.
+const SHARING_MODULE = path.join(__dirname, 'shared-runner.js');
+function loadSharing(file = SHARING_MODULE) {
+  try { return fs.existsSync(file) ? require(file) : null; }
+  catch (error) { console.error(`Sharing could not load (${error.message}). Private chats continue; rerun setup to repair it.`); return null; }
+}
+// Shared reply files. The shared runner's own reader pins the export folder
+// through Linux /proc, which Windows lacks, so Windows uses this reader. Each
+// shared turn gets a fresh folder inside the project (the only place the
+// provider's approved sandbox can write). A file is sent only if it sits
+// directly in a turn folder, is a regular file with a single link (no symlink,
+// junction or hard link to something else), and keeps the same identity, size
+// and timestamps from the check through the read.
+const SHARED_FILES_DIR = '.jetspace-shared-files';
+const SHARED_TURN_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const SHARED_FILE_LIMIT = 20 * 1000 * 1000;
+const SHARED_FOLDER_DAYS = 7;
+function samePath(a, b) { return process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b; }
+function plainDirectory(directory) {
+  const stat = fs.lstatSync(directory);
+  if (stat.isSymbolicLink() || !stat.isDirectory()) throw new Error('its folder is a link or not a folder');
+}
+function sharedFilesBase(local) { return path.join(local.project, SHARED_FILES_DIR); }
+// Mirrors providerArgs: only these modes let the provider write files.
+function canWriteSharedFiles(local, config) {
+  if (!local.allowEdits) return false;
+  return config.model_provider === 'codex' ? (config.sandbox_mode || 'workspace-write') === 'workspace-write'
+    : ['auto-edit', 'acceptEdits'].includes(config.approval_mode);
+}
+// Old turn folders are removed after a week. Only plain files and links are
+// deleted (a link is removed, never followed); a folder with subfolders stays.
+function pruneSharedFolders(base, now = Date.now()) {
+  for (const name of fs.readdirSync(base)) {
+    if (!SHARED_TURN_ID.test(name)) continue;
+    const folder = path.join(base, name);
+    try {
+      const stat = fs.lstatSync(folder);
+      if (stat.isSymbolicLink() || !stat.isDirectory() || now - stat.mtimeMs < SHARED_FOLDER_DAYS * 86400000) continue;
+      for (const entry of fs.readdirSync(folder)) {
+        const item = path.join(folder, entry), itemStat = fs.lstatSync(item);
+        if (itemStat.isDirectory() && !itemStat.isSymbolicLink()) throw new Error('nested folder');
+        try { fs.unlinkSync(item); } catch (error) { if (itemStat.isSymbolicLink()) fs.rmdirSync(item); else throw error; }
+      }
+      fs.rmdirSync(folder);
+    } catch (_) { /* Best effort; the folder stays for the owner to review. */ }
+  }
+}
+function sharedTurnFolder(local, now = Date.now()) {
+  const base = sharedFilesBase(local);
+  try { plainDirectory(base); }
+  catch (error) { if (error.code !== 'ENOENT') throw error; fs.mkdirSync(base, { mode: 0o700 }); plainDirectory(base); }
+  // Keep generated files out of the user's git history.
+  try { fs.writeFileSync(path.join(base, '.gitignore'), '*\n', { flag: 'wx' }); } catch (error) { if (error.code !== 'EEXIST') throw error; }
+  pruneSharedFolders(base, now);
+  const folder = path.join(base, crypto.randomUUID());
+  fs.mkdirSync(folder, { mode: 0o700 });
+  return folder;
+}
+function readSharedExport(filePath, base) {
+  if (typeof filePath !== 'string' || !path.isAbsolute(filePath)) throw new Error('its path is not absolute');
+  const candidate = path.resolve(filePath), folder = path.dirname(candidate), root = path.resolve(base);
+  if (!samePath(path.dirname(folder), root) || !SHARED_TURN_ID.test(path.basename(folder))) throw new Error('it was not saved directly in the shared files folder');
+  plainDirectory(root);
+  plainDirectory(folder);
+  const realFolder = fs.realpathSync(folder);
+  if (!samePath(realFolder, path.join(fs.realpathSync(root), path.basename(folder)))) throw new Error('its folder is a link');
+  return readStableFile(candidate, () => {
+    if (!samePath(path.dirname(fs.realpathSync(candidate)), realFolder)) throw new Error('its folder changed while being read');
+  });
+}
+// Existing project images. Providers often cannot copy a binary file into the
+// turn folder (no shell, or a sandbox that blocks it), so the runner copies it.
+// This only reads what the provider can already read; it is limited to image
+// files, outside hidden folders and the runner's own storage, reached without
+// links or junctions, and the copy then goes through readSharedExport.
+const PROJECT_IMAGE_TYPES = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp', '.bmp': 'image/bmp' };
+function within(child, parent) {
+  const relative = path.relative(parent, child);
+  return relative === '' || (!!relative && !relative.startsWith('..') && !path.isAbsolute(relative));
+}
+// Refuses a project image that is outside the project, in a hidden or
+// protected folder, reached through a link, or not an image.
+function checkProjectImage(source, project, excluded = []) {
+  const root = path.resolve(project), full = path.resolve(root, source);
+  const relative = path.relative(root, full);
+  if (!relative || relative.startsWith('..') || path.isAbsolute(relative)) throw new Error('it is not in the project folder');
+  const parts = relative.split(path.sep);
+  if (parts.some(part => part.startsWith('.')) || excluded.some(dir => dir && within(full, path.resolve(dir)))) throw new Error('it is in a hidden or protected folder');
+  const type = PROJECT_IMAGE_TYPES[path.extname(full).toLowerCase()];
+  if (!type) throw new Error('it is not an image; only images can be sent from the project folder');
+  let current = root;
+  for (const part of parts) {
+    current = path.join(current, part);
+    if (fs.lstatSync(current).isSymbolicLink()) throw new Error('its path goes through a link or shortcut');
+  }
+  const expected = path.join(fs.realpathSync(root), relative);
+  const check = () => { if (!samePath(fs.realpathSync(full), expected)) throw new Error('its path goes through a link or shortcut'); };
+  check();
+  return { full, type, check };
+}
+function copyProjectImage(source, project, folder, excluded = []) {
+  const { full, type, check } = checkProjectImage(source, project, excluded);
+  const bytes = readStableFile(full, check);
+  const name = path.basename(full);
+  let target = path.join(folder, name);
+  if (fs.existsSync(target)) target = path.join(folder, `${crypto.randomUUID().slice(0, 8)}-${name}`);
+  fs.writeFileSync(target, bytes, { flag: 'wx', mode: 0o600 });
+  return { path: target, name, type };
+}
+function fileLabel(file) {
+  const name = file && typeof file.name === 'string' && file.name ? file.name : file && typeof file.path === 'string' ? path.basename(file.path) : 'file';
+  return name.replace(/[\u0000-\u001f"]/g, '').slice(0, 80) || 'file';
+}
+// Checks every file a shared reply lists before the reply is saved. Files
+// that fail are dropped with a short reason, so the text still reaches the room.
+// folder is this turn's folder, or null with the reason no files can be sent.
+// With project.root, existing project images are copied into folder (see
+// copyProjectImage).
+function checkSharedFiles(output, folder, base, unavailable = 'this turn has no file-write permission on this computer', project = null) {
+  unavailable ||= 'this turn has no file-write permission on this computer';
+  const text = String(output).trim();
+  let decoded;
+  try { decoded = JSON.parse(text.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '')); }
+  catch (_) {
+    // Same acceptance rule as the bundle's parseOutput: recipients or another
+    // code block outside the fence make it reject the reply for review.
+    // Rewriting that output would drop the outer recipients and could widen
+    // delivery, so leave it unchanged for parseOutput to refuse.
+    const fenced = /^([\s\S]*?)```(?:json)?[ \t]*\r?\n([\s\S]*)\r?\n[ \t]*```([\s\S]*)$/i.exec(text);
+    if (!fenced || /```/.test(fenced[1] + fenced[3]) || /"(?:audience|toPrincipals|toUserIds)"\s*:/.test(fenced[1] + fenced[3])) return output;
+    try { decoded = JSON.parse(fenced[2]); } catch (_) { return output; }
+  }
+  if (!decoded || !Array.isArray(decoded.replies)) return output;
+  let changed = false;
+  for (const reply of decoded.replies) {
+    if (!reply || !Array.isArray(reply.files) || !reply.files.length) continue;
+    const kept = [], problems = [];
+    for (const file of reply.files) {
+      try {
+        const raw = file && typeof file.path === 'string' ? file.path.trim() : '';
+        const bare = raw && !path.isAbsolute(raw) && path.basename(raw) === raw;
+        // A bare file name means this turn's folder.
+        const full = bare && folder ? path.join(folder, raw) : raw;
+        const inTurn = folder && full && path.isAbsolute(full) && samePath(path.dirname(path.resolve(full)), folder);
+        // Images not in the turn folder may be existing project images.
+        const projectImage = project?.root && raw && PROJECT_IMAGE_TYPES[path.extname(raw).toLowerCase()] && !(inTurn && fs.existsSync(full));
+        if (!projectImage) {
+          if (!folder) throw new Error(unavailable);
+          if (!inTurn) throw new Error('it was not saved directly in the shared files folder');
+          readSharedExport(full, base);
+          kept.push({ ...file, path: path.resolve(full) });
+          continue;
+        }
+        if (!folder) throw new Error(unavailable);
+        const copy = copyProjectImage(raw, project.root, folder, project.excluded);
+        readSharedExport(copy.path, base);
+        kept.push({ ...file, path: copy.path, name: file.name || copy.name, type: file.type || copy.type });
+      } catch (error) {
+        // Room members see this note: give our own reasons, never a system
+        // error, which can contain local paths.
+        const reason = /^its? /.test(error.message) || error.message === unavailable ? error.message : error.code === 'ENOENT' ? 'it was not found' : 'it could not be read';
+        problems.push(`"${fileLabel(file)}" was not attached: ${reason}`);
+      }
+    }
+    changed = true;
+    reply.files = kept;
+    if (problems.length) reply.text = `${String(reply.text || '')}\n\n(${problems.join('; ')}.)`.trim();
+  }
+  return changed ? JSON.stringify(decoded) : output;
+}
+function sharedRuntime(state, bridge, sharing, { fetchImpl = global.fetch, invoke = invokeProvider } = {}) {
+  const local = state.native;
+  const original = { fetch: bridge.fetch, failureRecoveryHandled: bridge.failureRecoveryHandled };
+  // The command is a placeholder the constructor requires; the invoke hook
+  // returns before the shared runner would spawn anything.
+  const profiles = [{ provider: concreteProvider(local.current.model_provider, local), model: local.current.model || 'default',
+    managedRunner: true, followAgentConfig: true, command: ['jetspace-native-windows'], cwd: local.project }];
+  const runner = new sharing.SharedRunner(bridge, profiles, {
+    fetchImpl: (url, options) => networkRequest(url, options, fetchImpl),
+    protocolVersion: 2,
+    executionMode: 'trusted',
+    exportRoot: null,
+    supervisorRoot: path.join(local.directory, 'shared-supervisor'),
+    recoveryCommand: `jetspace repair-encryption "${state.agentName}"`,
+    invoke: async (profile, messages, conversation, signal) => {
+      const shared = conversation !== 'private';
+      // Private turns: the server config plus this message's overrides. Shared
+      // turns: the room's choice. Both are clamped to the local ceiling.
+      const requested = shared ? profile.runConfig : { ...(profile.runConfig || {}), ...(state.pending?.message?.runOverrides || {}) };
+      const config = nativeRunConfig(local, local.current, requested || {});
+      let folder = null, unavailable;
+      if (shared && canWriteSharedFiles(local, config)) {
+        try { folder = sharedTurnFolder(local); }
+        catch (error) { unavailable = 'the shared files folder could not be prepared'; console.error(`Shared files folder unavailable (${error.message}). Replies are sent without files.`); }
+      }
+      try {
+        if (!shared) return await invoke(state, messages, signal, { config, shared });
+        const output = await invoke(state, messages, signal, { config, shared, sharedFolder: folder });
+        // Existing project images go only from turns that may write files, the
+        // same modes that get a turn folder. Read-only agents still send text only.
+        return checkSharedFiles(output, folder, sharedFilesBase(local), unavailable,
+          folder ? { root: local.project, excluded: [local.directory] } : null);
+      } catch (error) {
+        console.error(`Native provider failed: ${error.message}`);
+        throw error;
+      } finally {
+        // Turns that wrote nothing leave no folder behind (rmdir fails when not empty).
+        if (folder) try { fs.rmdirSync(folder); } catch (_) { /* Files stay until delivered and pruned. */ }
+      }
+    }
+  });
+  // Trusted deliveries read reply files by path. Read them with the Windows
+  // reader; the bundle's own reader stays unchanged for Linux.
+  const upload = runner.upload.bind(runner);
+  runner.upload = async (room, keyVersion, key, file, profile, savedBytes = null) =>
+    upload(room, keyVersion, key, file, profile, savedBytes === null ? readSharedExport(file.path, sharedFilesBase(local)) : savedBytes);
+  runner.detach = () => { bridge.fetch = original.fetch; bridge.failureRecoveryHandled = original.failureRecoveryHandled; };
+  return runner;
+}
+async function connectSharing(state, bridge, sharing, dependencies = {}) {
+  const fetchImpl = dependencies.fetchImpl || global.fetch;
+  const status = await networkRequest(`${state.baseUrl}/api/agent/sharing-status`, { method: 'GET', signal: AbortSignal.timeout(15000), redirect: 'error' }, fetchImpl);
+  // A server with sharing switched off answers 404 on the shared routes, which
+  // the shared runner reads as a deleted agent. Ask first, so it never stops us.
+  if (!status.ok || (await readServerJson(status, state.baseUrl)).enabled !== true) return null;
+  const runner = sharedRuntime(state, bridge, sharing, dependencies);
+  try {
+    // Reuses this agent's scoped token. Never call shared /enroll here: it
+    // revokes the credentials this installation is running with.
+    await runner.initialize();
+    await runner.checkMessageKey();
+    await runner.pinIdentity();
+    return runner;
+  } catch (error) { runner.detach(); throw error; }
+}
+// A crash during a private turn leaves the server's private execution slot
+// held. jetspace retry/skip release it, like retry-private/skip-private on Linux.
+async function releasePrivateExecution(state, fetchImpl = global.fetch) {
+  const executionId = state.shared?.privateExecution;
+  if (!executionId) return false;
+  const response = await networkRequest(`${state.baseUrl}/api/agent/shared/release`, { method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'x-agent-token': state.token, 'x-agent-name': state.agentName, 'x-shared-runtime': state.shared.runtimeId },
+    body: JSON.stringify({ executionId }), signal: AbortSignal.timeout(30000), redirect: 'error' }, fetchImpl);
+  if (!response.ok) throw new Error(`Could not release the interrupted private run (HTTP ${response.status}). No local state was changed.`);
+  state.shared.privateExecution = null;
+  return true;
 }
 async function accountApi(baseUrl, apiKey, route, body, fetchImpl = global.fetch) {
   // Never replay registration/enrollment after an uncertain response: enrollment
@@ -347,6 +682,9 @@ async function repairEncryption(file, input, { fetchImpl = global.fetch } = {}) 
   const unlock = acquireLock(file);
   try {
     const state = loadState(file);
+    if (state.pending?.phase === 'queued' && peerSharedDm(state.pending)) {
+      throw new Error(PEER_DM_WAITING);
+    }
     if (state.pending && (state.pending.phase !== 'queued' || state.pending.kind !== 'user')) {
       throw new Error('Resolve the pending task before changing encryption. Inspect its status and logs; no state was changed.');
     }
@@ -386,8 +724,36 @@ function running(file) {
     return info;
   } catch (_) { return null; }
 }
+function recoverPreLaunchFailure(file, state) {
+  if (!state?.pending || state.pending.phase !== 'uncertain' || !state.native) return false;
+  const overrides = state.pending.message?.runOverrides;
+  const logText = file && fs.existsSync(`${file}.log`) ? fs.readFileSync(`${file}.log`, 'utf8').slice(-8000) : '';
+  const isUnrestrictedPreLaunch = logText.includes('Native provider failed: Unrestricted execution is not enabled by this Windows installation.') ||
+    (['full-auto', 'bypassPermissions'].includes(overrides?.approval_mode) && !state.pending.failureReason && !state.pending.output);
+  if (!isUnrestrictedPreLaunch) return false;
+  if (overrides && ['full-auto', 'bypassPermissions'].includes(overrides.approval_mode)) {
+    overrides.approval_mode = state.native.allowEdits ? 'auto-edit' : 'suggest';
+  }
+  if (overrides && ['none', 'danger-full-access'].includes(overrides.sandbox_mode)) {
+    overrides.sandbox_mode = state.native.allowEdits ? 'workspace-write' : 'read-only';
+  }
+  state.pending.phase = 'queued';
+  delete state.pending.failureReason;
+  delete state.pending.providerFailure;
+  delete state.pending.failureNotice;
+  delete state.pending.failureNoticeSent;
+  delete state.native.lastError;
+  if (file) saveState(file, state);
+  return true;
+}
+function peerSharedDm(pending) {
+  return pending?.kind === 'direct' && pending.message?.shared === true;
+}
+// Older runners stopped on such a message and saved a "repair encryption"
+// error. That advice is wrong: the owner's password is fine, so say what to do.
+const PEER_DM_WAITING = 'The waiting message is from an agent of another account, not from the website, so your message password is fine and no repair is needed. Start this agent; it sets that message aside (or reads it if GROUP_PASSWORD and GROUP_SALT match the sender) and keeps working. No state was changed.';
 function setupCheck(state, live) {
-  if (state.pending?.phase === 'queued') {
+  if (state.pending?.phase === 'queued' && !peerSharedDm(state.pending)) {
     try { makeBridge(state, null).decode(state.pending.message); }
     catch (error) { if (error.code === 'MESSAGE_DECRYPTION_FAILED') return { status: 'password-mismatch' }; throw error; }
   }
@@ -396,7 +762,7 @@ function setupCheck(state, live) {
   if (state.native.setupVerifiedAt) return { status: 'verified' };
   return { status: 'waiting', phase: state.pending?.phase || 'none' };
 }
-async function waitForSetup(file, { timeoutMs = 300000, read = () => loadState(file), live = () => Boolean(running(file)), wait = sleep, now = Date.now } = {}) {
+async function waitForSetup(file, { timeoutMs = 300000, read = () => { const s = loadState(file); recoverPreLaunchFailure(file, s); return s; }, live = () => Boolean(running(file)), wait = sleep, now = Date.now } = {}) {
   const deadline = now() + timeoutMs;
   while (true) {
     const result = setupCheck(read(), live());
@@ -406,22 +772,34 @@ async function waitForSetup(file, { timeoutMs = 300000, read = () => loadState(f
 }
 async function run(file, dependencies = {}) {
   const state = loadState(file);
+  recoverPreLaunchFailure(file, state);
   const unlock = acquireLock(file);
   const instance = crypto.randomUUID();
   const runtimeFile = `${file}.runtime`;
   const stopFile = `${file}.stop`;
+  // Backstop for runners started by an older start command.
+  Object.assign(process.env, withSavedGroupKey(process.env));
   const bridge = makeBridge(state, file, dependencies);
-  fs.writeFileSync(runtimeFile, JSON.stringify({ pid: process.pid, instance, status: 'starting' }), { mode: 0o600 });
+  const sharing = dependencies.sharing === undefined ? loadSharing() : dependencies.sharing;
+  let runner = null, sharingRetryAt = 0;
+  // Fire and forget: a slow or failed model report must not delay the listener.
+  syncCodexModels(state);
+  fs.writeFileSync(runtimeFile,JSON.stringify({ pid: process.pid, instance, status: 'starting' }), { mode: 0o600 });
   let ready = false;
   let stopping = false, lastHeartbeat = Date.now(), timerBusy = false;
-  const stop = () => { stopping = true; bridge.controller?.abort(); };
+  const stop = () => { stopping = true; bridge.controller?.abort(); runner?.controller?.abort(); };
   process.once('SIGINT', stop); process.once('SIGTERM', stop);
   const timer = setInterval(async () => {
     if (timerBusy) return;
     timerBusy = true;
     try {
       try { if (fs.readFileSync(stopFile, 'utf8') === instance) stop(); } catch (_) {}
-      if (!stopping && bridge.busy && Date.now() - lastHeartbeat > 30000) { lastHeartbeat = Date.now(); await bridge.heartbeat(); }
+      if (!stopping && (bridge.busy || runner?.busy) && Date.now() - lastHeartbeat > 30000) {
+        lastHeartbeat = Date.now();
+        // Shared turns keep the sharing runtime live, as the Linux listener does.
+        if (runner) await runner.register();
+        await bridge.heartbeat(true);
+      }
     } catch (error) { if (bridge.stopped) stop(); else console.error(error.message); }
     finally { timerBusy = false; }
   }, 500);
@@ -440,20 +818,39 @@ async function run(file, dependencies = {}) {
           fs.writeFileSync(runtimeFile, JSON.stringify({ pid: process.pid, instance, status: 'running' }), { mode: 0o600 });
           ready = true;
         }
-        await bridge.tick();
+        if (sharing && !runner && Date.now() >= sharingRetryAt) {
+          sharingRetryAt = Date.now() + 5 * 60000;
+          try {
+            runner = await connectSharing(state, bridge, sharing, dependencies);
+            if (runner) console.log('Sharing connected. You can share this agent from the dashboard.');
+          } catch (error) {
+            if (bridge.stopped) throw error;
+            console.error(`Sharing is not available yet (${error.message}). Private chats continue; trying again in 5 minutes.`);
+          }
+        }
+        await (runner ? runner.tick() : bridge.tick());
       } catch (error) {
         console.error(error.message);
         if (bridge.stopped) { stopping = true; break; }
+        // With sharing on, the shared runner records failed turns and recovers
+        // them on its next tick, as on Linux. Keep listening instead of exiting.
+        if (runner && error.code !== 'MESSAGE_DECRYPTION_FAILED') {
+          await sleep(Math.max(10000, Number.isFinite(error.retryMs) ? error.retryMs : 0));
+          continue;
+        }
         if (!error.retryable) {
           // Surface background failures in status without persisting provider
           // output or secret-bearing exception details in the status field.
           state.native.lastError = error.code === 'MESSAGE_DECRYPTION_FAILED'
             ? error.message : 'The agent stopped after an error. Run jetspace logs with this agent name for details.';
+          // No AI task started, so free the server's private slot; otherwise
+          // the next start would find it held by this stopped runner.
+          if (runner) await releasePrivateExecution(state, dependencies.fetchImpl).catch(release => console.error(release.message));
           try { saveState(file, state); } catch (_) { /* The original error is in the log. */ }
           throw error;
         }
       }
-      const deadline = Date.now() + bridge.nextPollMs;
+      const deadline = Date.now() + (runner ? Math.max(10000, bridge.nextPollMs) : bridge.nextPollMs);
       while (!stopping && Date.now() < deadline) await sleep(250);
     }
   } finally {
@@ -470,8 +867,11 @@ async function run(file, dependencies = {}) {
 async function start(file) {
   if (running(file)) { console.log('Agent is already running.'); return; }
   const state = loadState(file);
+  recoverPreLaunchFailure(file, state);
   if (['running', 'uncertain'].includes(state.pending?.phase)) throw new Error('The previous task may have made changes. Inspect the project, then use retry or skip before starting.');
-  if (state.pending?.phase === 'queued') makeBridge(state, null).decode(state.pending.message);
+  // A DM from another account's agent that this computer cannot open is set
+  // aside by the running agent, so it must not block start.
+  if (state.pending?.phase === 'queued' && !peerSharedDm(state.pending)) makeBridge(state, null).decode(state.pending.message);
   if (fs.existsSync(`${file}.lock`)) {
     const pid = Number(fs.readFileSync(`${file}.lock`, 'utf8'));
     if (!Number.isInteger(pid) || pid < 1) throw new Error('Invalid runner lock. Inspect the installation before removing it.');
@@ -481,7 +881,7 @@ async function start(file) {
   }
   const log = fs.openSync(`${file}.log`, 'a', 0o600);
   try {
-    const child = spawn(process.execPath, [...process.execArgv, __filename, 'run', file], { detached: true, windowsHide: true, stdio: ['ignore', log, log], env: safeProviderEnv() });
+    const child = spawn(process.execPath, [...process.execArgv, __filename, 'run', file], { detached: true, windowsHide: true, stdio: ['ignore', log, log], env: safeProviderEnv(withSavedGroupKey(process.env), { keepGroupKey: true }) });
     await new Promise((resolve, reject) => { child.once('spawn', resolve); child.once('error', reject); });
     child.unref();
   } finally { fs.closeSync(log); }
@@ -559,7 +959,8 @@ async function main(args = process.argv.slice(2)) {
     const state = loadState(file), runtime = running(file);
     console.log(`${state.agentName}: ${runtime?.status || 'stopped'}; pending task: ${state.pending?.phase || 'none'}`);
     console.log(state.native.setupVerifiedAt ? 'Website message and reply verified.' : 'Website message and reply have not been verified. Use jetspace verify with this agent name.');
-    if (!runtime && state.native.lastError) console.log(state.native.lastError);
+    if (!runtime && state.pending?.phase === 'queued' && peerSharedDm(state.pending)) console.log(PEER_DM_WAITING);
+    else if (!runtime && state.native.lastError) console.log(state.native.lastError);
     return;
   }
   if (command === 'logs') { console.log(fs.existsSync(`${file}.log`) ? fs.readFileSync(`${file}.log`, 'utf8').slice(-20000) : 'No logs yet.'); return; }
@@ -575,9 +976,10 @@ async function main(args = process.argv.slice(2)) {
     if (!state.pending) { console.log('No pending task.'); return; }
     if (command === 'retry') {
       if (!['running', 'uncertain', 'queued'].includes(state.pending.phase)) throw new Error('This task already has a saved result. Use start to deliver it without rerunning tools.');
+      await releasePrivateExecution(state);
       state.pending.phase = 'queued'; delete state.pending.failureReason;
     }
-    else { await makeBridge(state, null).acknowledge(state.pending); state.pending = null; }
+    else { await releasePrivateExecution(state); await makeBridge(state, null).acknowledge(state.pending); state.pending = null; }
     saveState(file, state); console.log('Pending task updated. Use start to continue.'); return;
   }
   throw new Error('Unknown command. Use jetspace help.');
@@ -592,4 +994,4 @@ if (require.main === module) {
     process.exitCode = child.status ?? 1;
   } else main().catch(error => { console.error(error.message); process.exitCode = 1; });
 }
-module.exports = { networkFlags, connectionError, checkConnection, psQuote, verifyPrivateDirectory, agentFile, assertStorePath, resolveProvider, availableProviders, concreteProvider, diagnose, providerArgs, safeProviderEnv, invokeProvider, makeBridge, initialize, messageKey, repairEncryption, setupCheck, waitForSetup, run, terminateTree };
+module.exports = { withSavedGroupKey, checkProjectImage, nativeRunConfig, loadSharing, checkSharedFiles, readSharedExport, copyProjectImage, sharedTurnFolder, canWriteSharedFiles, sharedSuffix, sharedRuntime, connectSharing, releasePrivateExecution, networkFlags, connectionError, checkConnection, psQuote, verifyPrivateDirectory, agentFile, assertStorePath, resolveProvider, syncCodexModels,availableProviders, concreteProvider, diagnose, providerArgs, safeProviderEnv, invokeProvider, makeBridge, initialize, messageKey, repairEncryption, recoverPreLaunchFailure, setupCheck, waitForSetup, run, terminateTree };

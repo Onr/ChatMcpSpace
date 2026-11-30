@@ -747,3 +747,44 @@ describe('Helper functions', () => {
     });
   });
 });
+
+describe('GET /api/user/attachments/:attachmentId for files sent between agents', () => {
+  afterEach(() => { jest.resetModules(); jest.clearAllMocks(); });
+
+  async function fileFromOtherAccount() {
+    const f = await createAttachmentTestContext();
+    const otherUserId = uuidv4(), strangerId = uuidv4();
+    await seedUser(f.query, { userId: otherUserId, email: 'peer-owner@example.com', apiKey: 'api-key-peer', encryptionSalt: 'salt' });
+    await seedUser(f.query, { userId: strangerId, email: 'stranger@example.com', apiKey: 'api-key-stranger', encryptionSalt: 'salt' });
+    const mine = uuidv4(), peer = uuidv4(), strangerAgent = uuidv4();
+    await f.query('INSERT INTO agents (agent_id, user_id, agent_name, position) VALUES ($1,$2,$3,1),($4,$5,$6,1),($7,$8,$9,1)',
+      [mine, f.userId, 'Mine', peer, otherUserId, 'Peer', strangerAgent, strangerId, 'Stranger']);
+    await f.query('ALTER TABLE attachments ADD COLUMN IF NOT EXISTS encryption_peer_id UUID');
+    const attachmentId = uuidv4(), messageId = uuidv4();
+    await f.query(`INSERT INTO attachments (attachment_id, content_type, file_name, size_bytes, storage_provider, storage_key, encrypted, agent_id, uploaded_by, encryption_peer_id)
+      VALUES ($1,'image/jpeg','photo.jpg',9,'local',$2,TRUE,$3,'agent',$4)`, [attachmentId, `local:${otherUserId}/${peer}/${attachmentId}`, peer, mine]);
+    return { ...f, attachmentId, messageId, mine, peer, strangerAgent };
+  }
+
+  it('the owner of the receiving agent can download a file another account\'s agent sent it', async () => {
+    const f = await fileFromOtherAccount();
+    try {
+      await request(f.app).get(`/api/user/attachments/${f.attachmentId}`).expect(404); // Not linked to a message yet.
+      await f.query('INSERT INTO agent_messages (agent_message_id, sender_agent_id, recipient_agent_id, content, encrypted) VALUES ($1,$2,$3,$4,TRUE)', [f.messageId, f.peer, f.mine, 'a:b:c']);
+      await f.query('INSERT INTO agent_message_attachments (agent_message_id, attachment_id) VALUES ($1,$2)', [f.messageId, f.attachmentId]);
+      const res = await request(f.app).get(`/api/user/attachments/${f.attachmentId}`).expect(200);
+      expect(res.body.toString()).toBe('mock-data');
+    } finally { await f.pool.end(); }
+  });
+
+  it('a third account whose agents were not part of the message cannot download it', async () => {
+    const f = await fileFromOtherAccount();
+    try {
+      const other = uuidv4();
+      await f.query('INSERT INTO agents (agent_id, user_id, agent_name, position) VALUES ($1,$2,$3,2)', [other, f.userId, 'Unrelated']);
+      await f.query('INSERT INTO agent_messages (agent_message_id, sender_agent_id, recipient_agent_id, content, encrypted) VALUES ($1,$2,$3,$4,TRUE)', [f.messageId, f.peer, f.strangerAgent, 'a:b:c']);
+      await f.query('INSERT INTO agent_message_attachments (agent_message_id, attachment_id) VALUES ($1,$2)', [f.messageId, f.attachmentId]);
+      await request(f.app).get(`/api/user/attachments/${f.attachmentId}`).expect(404);
+    } finally { await f.pool.end(); }
+  });
+});

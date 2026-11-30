@@ -14,6 +14,8 @@ const AGENT_SCOPE_RULES = [
   { method: 'GET', path: /^\/shared(?:\/.*)?$/, scope: 'agent.responses.read' },
   { method: 'POST', path: /^\/shared(?:\/.*)?$/, scope: 'agent.messages.write' },
   { method: 'PUT', path: /^\/shared\/identity$/, scope: 'agent.messages.write' },
+  // The runner publishes its own identity pin (browser key recovery).
+  { method: 'PUT', path: /^\/shared\/key-recovery\/identity-pin$/, scope: 'agent.messages.write' },
   { method: 'POST', path: /^\/attachments$/, scope: 'agent.attachments.write' },
   { method: 'GET', path: /^\/attachments\/[^/]+$/, scope: 'agent.attachments.read' },
   { method: 'GET', path: /^\/attachments\/[^/]+\/metadata$/, scope: 'agent.attachments.read' },
@@ -21,6 +23,9 @@ const AGENT_SCOPE_RULES = [
   { method: 'POST', path: /^\/questions$/, scope: 'agent.questions.write' },
   { method: 'GET', path: /^\/responses$/, scope: 'agent.responses.read' },
   { method: 'GET', path: /^\/config$/, scope: 'agent.responses.read' },
+  // Ciphertext-only samples, limited to the token's own agent by the route, so
+  // bridges and shared runners can prove a local password before using it.
+  { method: 'GET', path: /^\/encryption-samples$/, scope: 'agent.responses.read' },
   // Runners report provider-rejected models here so the picker stops offering them.
   { method: 'POST', path: /^\/models\/sync$/, scope: 'agent.messages.write' },
   { method: 'GET', path: /^\/brief\/?$/, scope: 'agent.responses.read' },
@@ -36,6 +41,10 @@ const AGENT_SCOPE_RULES = [
   { method: 'POST', path: /^\/messages\/direct$/, scope: 'agent.dm.write' },
   { method: 'GET', path: /^\/messages\/direct$/, scope: 'agent.dm.read' },
   { method: 'POST', path: /^\/messages\/direct\/ack$/, scope: 'agent.dm.read' },
+  { method: 'GET', path: /^\/dm-owner-copies$/, scope: 'agent.history.read' },
+  { method: 'POST', path: /^\/dm-owner-copies$/, scope: 'agent.dm.write' },
+  // Replaces the owner's reading key for this agent's DMs, so it needs write.
+  { method: 'POST', path: /^\/link-key$/, scope: 'agent.dm.write' },
   { method: 'GET', path: /^\/groups$/, scope: 'agent.groups.read' },
   { method: 'POST', path: /^\/groups$/, scope: 'agent.groups.write' },
   { method: 'POST', path: /^\/groups\/.+\/join$/, scope: 'agent.groups.write' },
@@ -428,6 +437,7 @@ function requireEmailVerification(req, res, next) {
 module.exports = {
   requireSession,
   attachUserFromSession,
+  fetchUserForSession,
   requireApiKey,
   protectRoute,
   requireEmailVerification,

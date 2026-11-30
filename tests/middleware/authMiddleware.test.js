@@ -39,7 +39,9 @@ describe('scoped agent config reads', () => {
     ['POST', '/brief/wake/claim', 'agent.responses.read'],
     ['POST', '/brief/wake/11111111-1111-4111-8111-111111111111/outcome', 'agent.responses.read'],
     ['POST', '/brief/suggestions', 'agent.messages.write'],
-    ['POST', '/models/sync', 'agent.messages.write']
+    ['POST', '/models/sync', 'agent.messages.write'],
+    // Bridges and shared runners prove a local password against their own ciphertext.
+    ['GET', '/encryption-samples', 'agent.responses.read']
   ])('%s %s requires %s', async (method, path, scope) => {
     verifyScopedCredential.mockResolvedValue({ agentName: 'Native Agent', agentId: 'agent-id', credentialId: 'credential-id', user: { userId: 'owner-id' }, scopes: [scope] });
     query.mockResolvedValue({ rows: [] });

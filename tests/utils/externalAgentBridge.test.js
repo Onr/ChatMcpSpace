@@ -441,6 +441,58 @@ describe('shared DM bridge encryption', () => {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it('sends a shared DM to another account\'s agent by ID without calling /discover', async () => {
+    const http = require('http');
+    const { execFile } = require('child_process');
+    const crypto = require('crypto');
+    const requests = [];
+    const server = http.createServer((req, res) => {
+      let body = '';
+      req.on('data', chunk => { body += chunk; });
+      req.on('end', () => {
+        requests.push({ path: req.url, body: body && JSON.parse(body) });
+        res.setHeader('content-type', 'application/json');
+        if (req.url === '/api/agent/connect-guide') return res.end(JSON.stringify({ externalAgentBridge: { protocolVersion: 1 } }));
+        if (req.url === '/api/agent/discover') { res.statusCode = 403; return res.end(JSON.stringify({ error: { code: 'FORBIDDEN_RESOURCE' } })); }
+        res.statusCode = 201; res.end('{}');
+      });
+    });
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-shared-dm-'));
+    const file = path.join(dir, 'state.json');
+    const state = fixture(); state.pending = null; state.baseUrl = `http://127.0.0.1:${server.address().port}`;
+    saveState(file, state);
+    const salt = Buffer.from('shared-salt-1234').toString('base64');
+    const groupKey = crypto.pbkdf2Sync('group-secret', Buffer.from(salt, 'base64'), 100000, 32, 'sha256').toString('base64');
+    const target = '0D330D60-08AF-4BB1-B2FF-0077FADE5336';
+    const send = extra => new Promise(resolve => {
+      const child = execFile(process.execPath, [path.join(__dirname, '../../scripts/external-agent-bridge.js'), 'send'],
+        { env: { ...process.env, GROUP_PASSWORD: '', GROUP_SALT: '', CHATSPACE_BRIDGE_STATE: file, CHATSPACE_TO_AGENT: target, ...extra } });
+      child.stdin.end('Hello other account');
+      let out = '', err = '';
+      child.stdout.on('data', d => { out += d; }); child.stderr.on('data', d => { err += d; });
+      child.on('close', code => resolve({ code, out, err }));
+    });
+    try {
+      const missing = await send({});
+      expect(missing.code).not.toBe(0);
+      expect(missing.err).toContain('GROUP_PASSWORD and GROUP_SALT');
+      expect(requests.some(r => r.path === '/api/agent/messages/direct')).toBe(false);
+
+      const sent = await send({ GROUP_PASSWORD: 'group-secret', GROUP_SALT: salt });
+      expect(sent.code).toBe(0);
+      expect(sent.out).toContain('Message sent.');
+      expect(requests.some(r => r.path === '/api/agent/discover')).toBe(false);
+      const dm = requests.find(r => r.path === '/api/agent/messages/direct');
+      expect(dm.body).toMatchObject({ toAgentName: target.toLowerCase(), encrypted: true, encryptionScope: 'shared_dm_password' });
+      expect(open(dm.body.content, groupKey)).toBe('Hello other account');
+      expect(() => open(dm.body.content, state.key)).toThrow();
+    } finally {
+      server.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
 
 it('notifies a standalone bridge owner of provider quota failures and retries delivery without replay', async () => {
@@ -462,4 +514,241 @@ it('notifies a standalone bridge owner of provider quota failures and retries de
   ]);
   expect(runtime).toHaveBeenCalledTimes(1);
   expect(state.pending.failureNoticeSent).toBe(true);
+});
+
+it('reports managed CLI version and applies queued self-update on confirmation without invoking provider', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-managed-update-'));
+  try {
+    const runnerPath = path.join(dir, 'agent-runner.sh');
+    fs.writeFileSync(path.join(dir, 'message_helper.py'), '_AGENT_CLI_VERSION = "1.5.6"\n', 'utf8');
+    fs.writeFileSync(runnerPath, '#!/usr/bin/env bash\nCLI_VERSION="1.5.6"\n', 'utf8');
+    const state = fixture();
+    state.pending = null;
+    const runtime = jest.fn();
+    const bridge = new Bridge(state, { fetchImpl: runtime, runtimeKey: 'local-key', managedRunner: runnerPath });
+
+    const manifest = {
+      version: '1.5.30',
+      files: {
+        'message_helper.py': '_AGENT_CLI_VERSION = "1.5.30"\n',
+        'agent-runner.sh': '#!/usr/bin/env bash\nCLI_VERSION="1.5.30"\n',
+        'AGENT_INSTRUCTIONS.md': '# Updated instructions\n'
+      }
+    };
+    const encryptedManifest = seal(JSON.stringify(manifest), state.key);
+    const updateMsg = {
+      messageId: '11111111-1111-4111-8111-111111111111',
+      responseType: 'text',
+      from: 'system',
+      content: 'System update is available.',
+      encrypted: false,
+      timestamp: '2026-11-11T15:35:54.000Z',
+      updateAction: { type: 'queued_self_update', encryptedPayload: encryptedManifest }
+    };
+    const confirmMsg = {
+      messageId: '22222222-2222-4222-8222-222222222222',
+      responseType: 'text',
+      from: 'user',
+      content: seal('confirm update', state.key),
+      encrypted: true,
+      timestamp: '2026-11-11T15:35:55.000Z'
+    };
+
+    const inbox = [updateMsg, confirmMsg];
+    const sentMessages = [];
+    const ackedIds = [];
+    const polledRoutes = [];
+    bridge.api = jest.fn(async (route, body) => {
+      if (route.startsWith('/responses?')) {
+        polledRoutes.push(route);
+        return { responses: [...inbox] };
+      }
+      if (route === '/responses/ack') {
+        ackedIds.push(body.messageId);
+        const idx = inbox.findIndex(m => m.messageId === body.messageId);
+        if (idx >= 0) inbox.splice(idx, 1);
+        return { ok: true };
+      }
+      if (route === '/messages') {
+        sentMessages.push(open(body.content, state.key));
+        return { ok: true };
+      }
+      return {};
+    });
+
+    await bridge.poll();
+    expect(polledRoutes[0]).toContain('agentCliVersion=1.5.6');
+    await bridge.completePending();
+    expect(ackedIds).toEqual([updateMsg.messageId]);
+    expect(sentMessages).toEqual([]);
+
+    await bridge.poll();
+    await bridge.completePending();
+    expect(ackedIds).toEqual([updateMsg.messageId, confirmMsg.messageId]);
+    expect(sentMessages).toEqual(['Self-update applied successfully (version 1.5.30, 3 files).']);
+    expect(polledRoutes.some(r => r.includes('agentCliVersion=1.5.30'))).toBe(true);
+    expect(fs.readFileSync(path.join(dir, 'message_helper.py'), 'utf8')).toContain('1.5.30');
+    expect(runtime).not.toHaveBeenCalled();
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+describe('owners read their agent\'s messages with other accounts\' agents', () => {
+  const { linkKeyFingerprint } = require('../../scripts/external-agent-bridge');
+  const groupOptions = { groupPassword: 'a-separate-dm-secret', groupSalt: Buffer.from('team-salt').toString('base64') };
+
+  it('hands the owner the agent-to-agent key sealed with the owner\'s message key, once', async () => {
+    const state = fixture(); state.pending = null;
+    const bridge = new Bridge(state, groupOptions);
+    bridge.api = jest.fn().mockResolvedValue({});
+    bridge.heartbeat = jest.fn();
+    bridge.poll = jest.fn();
+    await bridge.tick();
+    await bridge.tick();
+    const posts = bridge.api.mock.calls.filter(([route]) => route === '/link-key');
+    expect(posts).toHaveLength(1);
+    expect(posts[0][1].fingerprint).toBe(linkKeyFingerprint(bridge.groupKey));
+    expect(open(posts[0][1].wrappedKey, state.key)).toBe(bridge.groupKey); // The owner's browser opens it.
+    expect(JSON.stringify(posts[0][1])).not.toContain(bridge.groupKey); // Never sent in the clear.
+  });
+
+  it('keeps working and retries later when the key cannot be handed over; agents without a key send nothing', async () => {
+    const state = fixture(); state.pending = null;
+    const bridge = new Bridge(state, groupOptions);
+    bridge.api = jest.fn().mockRejectedValue(new Error('offline'));
+    const error = jest.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      await expect(bridge.publishLinkKey()).resolves.toBe(false);
+      await expect(bridge.publishLinkKey()).resolves.toBe(false);
+      expect(bridge.api.mock.calls.filter(([route]) => route === '/link-key')).toHaveLength(1); // Waits before retrying.
+    } finally { error.mockRestore(); }
+    const noKey = new Bridge(fixture(), { groupPassword: '', groupSalt: '' });
+    noKey.api = jest.fn();
+    await expect(noKey.publishLinkKey()).resolves.toBe(false);
+    expect(noKey.api).not.toHaveBeenCalled();
+  });
+
+  it('never seals the key with an account password that does not open the owner\'s messages', async () => {
+    const state = fixture(); state.pending = null;
+    const bridge = new Bridge(state, groupOptions);
+    const other = crypto.randomBytes(32).toString('base64');
+    bridge.api = jest.fn(async route => (route === '/encryption-samples' ? { samples: [seal('owner text', other)] } : {}));
+    const error = jest.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      await expect(bridge.publishLinkKey()).resolves.toBe(false);
+    } finally { error.mockRestore(); }
+    expect(bridge.api.mock.calls.some(([route]) => route === '/link-key')).toBe(false);
+    bridge.linkKeyRetryAt = 0;
+    bridge.api = jest.fn(async route => (route === '/encryption-samples' ? { samples: [seal('owner text', state.key)] } : {}));
+    await expect(bridge.publishLinkKey()).resolves.toBe(true);
+    expect(bridge.api.mock.calls.filter(([route]) => route === '/link-key')).toHaveLength(1);
+  });
+
+  it('keeps a reply to another account\'s agent while the account password is wrong, instead of a note the owner cannot open', async () => {
+    const message = { fromAgent: 'peer-id', fromAgentId: crypto.randomUUID(), shared: true, encrypted: true, content: 'x' };
+    const bridge = new Bridge(fixture(), groupOptions);
+    const p = { kind: 'direct', id: crypto.randomUUID(), message, output: 'Here it is' };
+    bridge.prepareReply(p);
+    bridge.state.pending = p;
+    bridge.api = jest.fn(async route => (route === '/encryption-samples' ? { samples: [seal('owner text', crypto.randomBytes(32).toString('base64'))] } : {}));
+    const error = jest.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      await expect(bridge.completePending()).rejects.toMatchObject({ retryable: true });
+    } finally { error.mockRestore(); }
+    expect(bridge.state.pending).toBe(p);
+    expect(p.heldForOwner).toBeUndefined();
+    expect(bridge.api.mock.calls.map(([route]) => route)).toEqual(['/encryption-samples']);
+  });
+
+  it('no duplicate "Reply to" copy once the owner can read the reply itself; a key that cannot be handed over never stalls the agent', async () => {
+    const message = { fromAgent: 'peer-id', fromAgentId: crypto.randomUUID(), shared: true, encrypted: true, content: 'x' };
+    const published = new Bridge(fixture(), groupOptions);
+    published.linkKeyPublished = true;
+    const p = { kind: 'direct', id: crypto.randomUUID(), message, output: 'Here it is' };
+    published.prepareReply(p);
+    expect(p.mirror).toBeUndefined();
+    published.api = jest.fn().mockResolvedValue({});
+    published.state.pending = p;
+    await published.completePending();
+    expect(published.api.mock.calls.map(([route]) => route)).toContain('/messages/direct');
+    expect(published.api.mock.calls.some(([route]) => route === '/messages')).toBe(false);
+
+    const fallback = new Bridge(fixture(), groupOptions); // Key not handed over yet.
+    const q = { kind: 'direct', id: crypto.randomUUID(), message, output: 'Here it is' };
+    fallback.prepareReply(q);
+    fallback.state.pending = q;
+    fallback.publishLinkKey = jest.fn().mockResolvedValue(false); // e.g. /link-key keeps failing.
+    fallback.api = jest.fn().mockResolvedValue({});
+    await fallback.completePending();
+    expect(q.mirror).toBeUndefined();
+    expect(fallback.state.pending).toBeNull(); // Free to take the next message.
+    const routes = fallback.api.mock.calls.map(([route]) => route);
+    expect(routes).not.toContain('/messages/direct'); // The other owner could not have read it.
+    expect(routes.filter(route => route === '/messages')).toHaveLength(1);
+    const note = open(fallback.api.mock.calls.find(([route]) => route === '/messages')[1].content, fallback.state.key);
+    expect(note).toContain('could not yet give you the key');
+    expect(note).toContain('Here it is');
+  });
+
+  it('a reply the other owner cannot read yet goes to this agent\'s owner instead, and the agent keeps working', async () => {
+    const message = { fromAgent: 'peer-id', fromAgentName: 'peer-notes', fromAgentId: crypto.randomUUID(), shared: true, encrypted: true, content: 'x' };
+    const bridge = new Bridge(fixture(), groupOptions);
+    bridge.linkKeyPublished = true;
+    const p = { kind: 'direct', id: crypto.randomUUID(), message, output: 'The error was ENOENT' };
+    bridge.prepareReply(p);
+    bridge.state.pending = p;
+    const sent = [];
+    let failOwnerPost = true;
+    bridge.api = jest.fn(async (route, body) => {
+      sent.push([route, body]);
+      if (route === '/messages/direct') throw Object.assign(new Error('not ready'), { code: 'OWNER_HISTORY_NOT_READY', retryable: true });
+      if (route === '/messages' && failOwnerPost) { failOwnerPost = false; throw Object.assign(new Error('offline'), { retryable: true }); }
+      return {};
+    });
+    await expect(bridge.completePending()).rejects.toThrow('offline');
+    expect(bridge.state.pending.phase).toBe('ready');
+    await bridge.completePending(); // The retry posts the same owner note, without another DM attempt.
+    expect(bridge.state.pending).toBeNull();
+    expect(sent.filter(([route]) => route === '/messages/direct')).toHaveLength(1);
+    const notes = sent.filter(([route]) => route === '/messages').map(([, body]) => body);
+    expect(notes).toHaveLength(2);
+    expect(notes[0].clientMessageId).toBe(notes[1].clientMessageId);
+    const text = open(notes[1].content, bridge.state.key);
+    expect(text).toContain('"peer-notes"');
+    expect(text).toContain('The error was ENOENT');
+  });
+
+  it('a reply to another account\'s agent carries project images, encrypted for that agent', async () => {
+    const project = fs.mkdtempSync(path.join(os.tmpdir(), 'peer-image-'));
+    fs.writeFileSync(path.join(project, 'photo.jpg'), Buffer.from([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3]));
+    const state = fixture();
+    const peerId = crypto.randomUUID();
+    const uploads = [];
+    const fetchImpl = jest.fn(async (url, options) => {
+      if (String(url).endsWith('/api/agent/attachments')) {
+        uploads.push(Object.fromEntries([...options.body.entries()].filter(([name]) => name !== 'file')));
+        uploads[uploads.length - 1].bytes = Buffer.from(await options.body.get('file').arrayBuffer());
+        return { ok: true, json: async () => ({ attachmentId: `attachment-${uploads.length}` }) };
+      }
+      return { ok: true, json: async () => ({ choices: [{ message: { content: `Here: ![photo](${path.join(project, 'photo.jpg')})` } }] }) };
+    });
+    try {
+      const bridge = new Bridge(state, { ...groupOptions, fetchImpl, runtimeKey: 'local-key', replyFileRoots: [project] });
+      bridge.linkKeyPublished = true;
+      state.pending = { phase: 'queued', kind: 'direct', channel: 'peer', id: crypto.randomUUID(),
+        message: { fromAgent: peerId, fromAgentId: peerId, shared: true, encrypted: true, content: seal('send me the photo', bridge.groupKey) } };
+      const sent = [];
+      bridge.api = jest.fn(async (route, body) => { sent.push([route, body]); return {}; });
+      await bridge.completePending();
+      expect(uploads).toHaveLength(1);
+      expect(uploads[0].encryptionPeerId).toBe(peerId);
+      const decipher = crypto.createDecipheriv('aes-256-gcm', Buffer.from(bridge.groupKey, 'base64'), Buffer.from(uploads[0].ivBase64, 'base64'));
+      decipher.setAuthTag(Buffer.from(uploads[0].authTagBase64, 'base64'));
+      expect(Buffer.concat([decipher.update(uploads[0].bytes), decipher.final()])).toEqual(fs.readFileSync(path.join(project, 'photo.jpg')));
+      const [, reply] = sent.find(([route]) => route === '/messages/direct');
+      expect(reply.attachmentIds).toEqual(['attachment-1']);
+      expect(open(reply.content, bridge.groupKey)).toContain('[Image attached: photo]');
+    } finally { fs.rmSync(project, { recursive: true, force: true }); }
+  });
 });

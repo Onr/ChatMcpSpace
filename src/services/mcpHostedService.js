@@ -92,6 +92,10 @@ async function configurePeer(options, peerIdValue, encodedKey) {
       const sealed = vault.wrap(key, { ...ctx.grant, grant_id: `${ctx.grant.grant_id}:${peerIdValue}` });
       await query(`INSERT INTO mcp_hosted_peer_keys(grant_id,peer_id,sealed_key) VALUES($1,$2,$3)
         ON CONFLICT(grant_id,peer_id) DO UPDATE SET sealed_key=EXCLUDED.sealed_key`, [ctx.grant.grant_id, peerIdValue, sealed]);
+      const linkKeys = require('./agentLinkKeyService');
+      const encoded = Buffer.from(key.toString('base64'));
+      try { await linkKeys.store(ctx.grant.agent_id, linkKeys.fingerprintOf(key), vault.seal(encoded, ctx.key)); }
+      finally { encoded.fill(0); }
       return { configured: true, peerId: peerIdValue };
     } finally { key.fill(0); }
   } finally { await ctx.close(); }
@@ -103,6 +107,13 @@ async function contentKey(ctx, peer) {
   if (!row) throw failure('This shared peer needs its separate encryption key. Configure it once in the connection page.');
   const key = vault.unwrap(row.sealed_key, { ...ctx.grant, grant_id: `${ctx.grant.grant_id}:${peerId(peer)}` });
   ctx.peerKeys.push(key);
+  // The owner reads this agent's messages with that peer: hand over the key
+  // sealed with the owner's own message key (the server cannot open it).
+  const encoded = Buffer.from(key.toString('base64'));
+  try {
+    const linkKeys = require('./agentLinkKeyService');
+    await linkKeys.store(ctx.grant.agent_id, linkKeys.fingerprintOf(key), vault.seal(encoded, ctx.key));
+  } finally { encoded.fill(0); }
   return key;
 }
 
@@ -265,7 +276,8 @@ async function operate(ctx, name, args) {
     const result = await api(name === 'send_message' ? '/api/agent/messages' : '/api/agent/messages/direct', 'POST', {
       ...(recipient ? { toAgentName: recipient.agentName } : { agentName: grant.agent_name }),
       content: saved.content, encrypted: true, clientMessageId: args.idempotencyId, attachmentIds,
-      ...(recipient?.shared ? { toAgentName: peerId(recipient), encryptionScope: 'shared_dm_password' } : {})
+      ...(recipient?.shared ? { toAgentName: peerId(recipient), encryptionScope: 'shared_dm_password',
+        linkKeyFingerprint: require('./agentLinkKeyService').fingerprintOf(messageKey) } : {})
     });
     return { sent: true, messageId: result.messageId, idempotencyId: args.idempotencyId, attachmentIds };
   }

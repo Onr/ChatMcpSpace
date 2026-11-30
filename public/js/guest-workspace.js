@@ -746,7 +746,8 @@
       $('guestComposer').hidden = false;
       const lastSeen = context.room.runtimeLastSeenAt ? Date.now() - new Date(context.room.runtimeLastSeenAt).getTime() : Infinity;
       const remaining = state.workspace?.share?.maxMessages ? ` · ${state.workspace.share.messagesRemaining} of ${state.workspace.share.maxMessages} messages left` : '';
-      conversationMessage((context.room.executionUncertain ? 'Work needs owner review' : lastSeen > 120000 ? 'Offline · messages will wait for the agent' : 'Online') + remaining);
+      const historyNote = context.room.historyFromJoin ? ' · You see messages from when you joined' : '';
+      conversationMessage((context.room.executionUncertain ? 'Work needs owner review' : lastSeen > 120000 ? 'Offline · messages will wait for the agent' : 'Online') + remaining + historyNote);
       const cachedMessages = state.messagesByRoom.get(roomId) || [];
       const hadCache = state.messagesByRoom.has(roomId);
       const lastSequence = cachedMessages.reduce((last, item) => Math.max(last, Number(item.seq) || 0), 0);

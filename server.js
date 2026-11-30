@@ -22,6 +22,7 @@ const { ensureEncryptionColumns } = require('./src/db/migrations/encryptionColum
 const { ensureLastSeenAtColumn } = require('./src/db/migrations/lastSeenAt');
 const { runAllMigrations, ensureArchiveTables } = require('./src/db/runMigrations');
 const { startScheduledMessageDelivery } = require('./src/services/scheduledMessageService');
+const { listSwitchableAccounts } = require('./src/services/linkedAccounts');
 const { globalErrorHandler, notFoundHandler } = require('./src/middleware/errorMiddleware');
 const RedisStore = require('connect-redis').default || require('connect-redis');
 const { sessionRedisClient } = require('./src/utils/redisClient');
@@ -54,6 +55,8 @@ const { isPublicHttpsConfigured } = require('./src/utils/publicHttps');
 const app = express();
 // Templates stamp local CSS/JS URLs with the file's mtime (see assetUrl.js).
 app.locals.assetUrl = assetUrl;
+// Absolute origin for canonical and link-preview tags.
+app.locals.siteUrl = (process.env.BASE_URL || '').replace(/\/+$/, '');
 
 // Get port from environment or use default
 const PORT = parseInt(process.env.PORT || '3000', 10);
@@ -171,12 +174,16 @@ app.use(express.urlencoded({ extended: true, limit: '2mb' }));
 // Serve static files from public directory.
 // In production, cache for 1 day and rely on etag for revalidation. Critical
 // scripts (dashboard.js, multi-chat.js, rich-rendering.js) and the main
-// stylesheet bust the cache via ?v=Date.now() on every page load, so they
-// pick up new versions immediately.
+// stylesheet carry a ?v= based on the file's modified time (assetUrl), so they
+// stay cached until the file changes.
 app.use(express.static(path.join(__dirname, 'public'), {
   maxAge: IS_PROD ? '1d' : 0,
   etag: true,
   lastModified: true,
+  setHeaders(res, filePath) {
+    // Chat apps may load the link-preview image from their own origin.
+    if (path.basename(filePath) === 'og-card.jpg') res.set('Cross-Origin-Resource-Policy', 'cross-origin');
+  },
 }));
 
 // Configure session middleware
@@ -234,6 +241,8 @@ app.use((req, res, next) => {
   } else {
     res.locals.user = null;
   }
+  // Other accounts already signed in during this browser session (for the account switcher)
+  res.locals.linkedAccounts = listSwitchableAccounts(req.session);
   next();
 });
 
@@ -463,6 +472,7 @@ async function startServer() {
 
     startScheduledMessageDelivery();
     require('./src/services/mcpHostedService').startCleanup();
+    require('./src/shared/keyRecoveryService').startCleanup();
     require('./src/services/modelRefreshService').startModelRefresh();
 
     const tlsConfig = loadTlsConfig();

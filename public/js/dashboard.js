@@ -1239,6 +1239,9 @@ function pinChatToSidePanel(agentId, agentName, externalProvider = '') {
   if (shouldSuppressPinControlsForMobile()) {
     return false;
   }
+  if (agentId === selectedAgentId && isCollaboratorChatView()) {
+    return false;
+  }
 
   if (!agentId || !window.MultiChatManager || typeof window.MultiChatManager.openSidePanel !== 'function') {
     return false;
@@ -1250,11 +1253,25 @@ function pinChatToSidePanel(agentId, agentName, externalProvider = '') {
   return true;
 }
 
+// A chat someone else shared with this account. Only the agent's owner may see
+// or change its provider, model and permission settings.
+function isCollaboratorChatView() {
+  return selectedChatContext?.mode === 'shared' && selectedChatContext.role !== 'owner';
+}
+
+function hideAgentConfigForCollaborator() {
+  document.getElementById('mobileAgentStatusStrip')?.classList.add('hidden');
+  document.getElementById('agentConfigDropdown')?.classList.add('hidden');
+  document.getElementById('messageInputArea')?.classList.remove('message-input--config-open');
+  document.getElementById('interAgentStatsInline')?.classList.add('hidden');
+}
+
 function updateMainPinButtonState() {
   const pinBtn = document.getElementById('pinToSideBtn');
   if (!pinBtn) return;
 
-  const hasSelectedAgent = Boolean(selectedAgentId);
+  // Side tiles open the private chat and its settings, which a collaborator does not own.
+  const hasSelectedAgent = Boolean(selectedAgentId) && !isCollaboratorChatView();
   const shouldHideForMobile = shouldSuppressPinControlsForMobile();
   pinBtn.classList.toggle('hidden', !hasSelectedAgent || shouldHideForMobile);
 
@@ -2045,11 +2062,19 @@ document.addEventListener('DOMContentLoaded', async () => {
       if (['ArrowUp', 'PageUp', 'Home'].includes(event.key)) releaseSendScrollPin();
     });
 
+    // Fetch the full history only when the reader scrolls up to the top of a
+    // chat that has finished drawing. While a chat opens, its first messages
+    // sit near the top, and a long chat's full history can take a phone
+    // tens of seconds to draw.
+    let olderHistoryLastScrollTop = convArea.scrollTop;
     convArea.addEventListener('scroll', () => {
-      if (convArea.scrollTop > 300) return;
+      const movedUp = convArea.scrollTop < olderHistoryLastScrollTop;
+      olderHistoryLastScrollTop = convArea.scrollTop;
+      if (!movedUp || convArea.scrollTop > 300) return;
       if (!selectedAgentId || selectedAgentId === '__ALL__') return;
       if (selectedChatContext?.mode === 'shared') return;
       if (conversationHasMore.get(selectedAgentId) !== true || isLoadingOlderMessages) return;
+      if (conversationRendersInFlight > 0 || forceScrollToBottomOnNextRender) return;
       if (Date.now() < forceScrollToBottomUntil) return;
       loadOlderMessagesInBackground(selectedAgentId, null);
     }, { passive: true });
@@ -5917,6 +5942,8 @@ function setupScheduledMessageHold() {
   userMessageSendButton.addEventListener('pointerdown', (event) => {
     if (event.button !== undefined && event.button !== 0) return;
     cancelHold();
+    // Shared sends ignore run settings and scheduling, like the submit path.
+    if (selectedChatContext?.mode === 'shared') return;
     holdTimer = setTimeout(() => {
       holdTimer = null;
       suppressNextClick = true;
@@ -6060,6 +6087,7 @@ async function openRunSettingsDialog(onDone) {
 }
 
 function openScheduleMessageActions() {
+  if (selectedChatContext?.mode === 'shared') return;
   document.getElementById('scheduleMessageActionsDialog')?.remove();
   const hasMessage = Boolean(userMessageInput?.value.trim());
   const summary = summarizeRunOverrides(getPendingRunOverrides());
@@ -6270,7 +6298,36 @@ function openScheduledMessageEditDialog(message, onSaved) {
 /**
  * Enable/disable composer controls based on current state
  */
+// The owner of a shared chat can send a note only the agent sees. It resets
+// after each send so the next message is visible to everyone again.
+function syncAgentOnlyToggle() {
+  const toggle = typeof document !== 'undefined' && document.getElementById('agentOnlyToggle');
+  if (!toggle) return;
+  const allowed = selectedChatContext?.mode === 'shared' && selectedChatContext?.role === 'owner';
+  toggle.hidden = !allowed;
+  if (!allowed && toggle.getAttribute('aria-pressed') === 'true') setAgentOnly(false);
+}
+function agentOnlySelected() {
+  const toggle = typeof document !== 'undefined' && document.getElementById('agentOnlyToggle');
+  return Boolean(toggle && !toggle.hidden && toggle.getAttribute('aria-pressed') === 'true');
+}
+function setAgentOnly(on) {
+  const toggle = typeof document !== 'undefined' && document.getElementById('agentOnlyToggle');
+  if (!toggle) return;
+  toggle.setAttribute('aria-pressed', String(Boolean(on)));
+  toggle.classList.toggle('agent-only-toggle--on', Boolean(on));
+  if (userMessageInput) {
+    if (on) { userMessageInput.dataset.publicPlaceholder ||= userMessageInput.placeholder; userMessageInput.placeholder = 'Private note: only you and the agent will see this…'; }
+    else if (userMessageInput.dataset.publicPlaceholder) userMessageInput.placeholder = userMessageInput.dataset.publicPlaceholder;
+  }
+}
+if (typeof document !== 'undefined') document.addEventListener('click', event => {
+  const toggle = event.target?.closest?.('#agentOnlyToggle');
+  if (toggle) setAgentOnly(toggle.getAttribute('aria-pressed') !== 'true');
+});
+
 function updateComposerState() {
+  if (typeof syncAgentOnlyToggle === 'function') syncAgentOnlyToggle();
   if (typeof window !== 'undefined' && window.MessageReplies) {
     window.MessageReplies.setContext(selectedChatContext?.conversationId || selectedAgentId);
   }
@@ -6396,7 +6453,8 @@ function updateComposerState() {
   const isMcp = hasAgent && (isMcpAgent(selectedAgentId) || isMcpAgent(selectedAgentName));
   if (stopBtn) stopBtn.disabled = !hasAgent || isNewsFeed;
   if (configBtn) configBtn.disabled = !hasAgent || isNewsFeed || isMcp;
-  const collaboratorView = selectedChatContext?.mode === 'shared' && selectedChatContext.role !== 'owner';
+  const collaboratorView = isCollaboratorChatView();
+  if (collaboratorView) hideAgentConfigForCollaborator();
   if (stopBtn) stopBtn.hidden = collaboratorView;
   if (configContainer) configContainer.hidden = collaboratorView || isMcp;
   // Hide the entire config container when no agent is selected or for MCP agents
@@ -6552,14 +6610,21 @@ function setupAgentControls() {
       configStrip?.setAttribute('aria-expanded', isOpen ? 'true' : 'false');
     };
 
-    const openConfigDropdown = async () => {
+    const openConfigDropdown = async ({ focusControl = false } = {}) => {
       if (!configDropdown.classList.contains('hidden')) return;
+      if (isCollaboratorChatView()) return;
       configDropdown.classList.remove('hidden');
       syncConfigDropdownState();
+      if (focusControl) {
+        configProvider?.focus();
+      }
 
       if (getResolvedSelectedAgentName()) {
         await ensureProviderModelsLoaded();
         await loadAgentConfig();
+      }
+      if (focusControl && !configDropdown.classList.contains('hidden') && !configDropdown.contains(document.activeElement)) {
+        configProvider?.focus();
       }
     };
 
@@ -6569,15 +6634,15 @@ function setupAgentControls() {
       syncConfigDropdownState();
     };
 
-    const toggleConfigDropdown = async () => {
+    const toggleConfigDropdown = async (options = {}) => {
       if (configDropdown.classList.contains('hidden')) {
-        await openConfigDropdown();
+        await openConfigDropdown(options);
       } else {
         closeConfigDropdown();
       }
     };
 
-    configBtn.addEventListener('click', toggleConfigDropdown);
+    configBtn.addEventListener('click', () => toggleConfigDropdown());
 
     configStrip?.addEventListener('click', async () => {
       if (!isDashboardFastModeEnabled()) return;
@@ -6588,7 +6653,7 @@ function setupAgentControls() {
       if (!isDashboardFastModeEnabled()) return;
       if (e.key !== 'Enter' && e.key !== ' ') return;
       e.preventDefault();
-      await toggleConfigDropdown();
+      await toggleConfigDropdown({ focusControl: true });
     });
 
     // Close dropdown when clicking outside
@@ -6598,9 +6663,69 @@ function setupAgentControls() {
       }
     });
 
-    document.addEventListener('keydown', (e) => {
+    document.addEventListener('keydown', async (e) => {
       if (e.key === 'Escape' && !configDropdown.classList.contains('hidden')) {
+        const focusWasInDropdown = configDropdown.contains(document.activeElement) || e.target === configBtn;
+        e.preventDefault();
         closeConfigDropdown();
+        if (focusWasInDropdown) {
+          document.getElementById('userMessageInput')?.focus();
+        }
+        return;
+      }
+
+      const isAltMShortcut = e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && (
+        e.code === 'KeyM' || (typeof e.key === 'string' && e.key.toLowerCase() === 'm')
+      );
+      const isCtrlPeriodShortcut = (e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && (
+        e.code === 'Period' || e.key === '.'
+      );
+      const isModelPickerShortcut = isAltMShortcut || isCtrlPeriodShortcut;
+      if (!isModelPickerShortcut || e.defaultPrevented) return;
+      if (e.target?.closest?.('dialog, [role="dialog"], [aria-modal="true"], [id$="Modal"]')) return;
+
+      const activeTile = e.target?.closest?.('.chat-tile') || document.activeElement?.closest?.('.chat-tile');
+      if (activeTile) {
+        const tileConfigContainer = activeTile.querySelector('.chat-tile__config-container');
+        const tileConfigBtn = activeTile.querySelector('.chat-tile__config-btn');
+        const tileConfigDropdown = activeTile.querySelector('.chat-tile__config-dropdown');
+        if (
+          tileConfigBtn &&
+          tileConfigDropdown &&
+          !tileConfigBtn.disabled &&
+          !tileConfigContainer?.hidden &&
+          tileConfigContainer?.style.display !== 'none'
+        ) {
+          e.preventDefault();
+          closeConfigDropdown();
+          const wasClosed = tileConfigDropdown.classList.contains('hidden');
+          tileConfigBtn.click();
+          if (wasClosed) {
+            (activeTile.querySelector('.chat-tile__config-provider-select') ||
+              activeTile.querySelector('.chat-tile__config-model-select'))?.focus();
+          } else {
+            activeTile.querySelector('.chat-tile__textarea')?.focus();
+          }
+        }
+        return;
+      }
+
+      const configContainer = document.getElementById('agentConfigContainer');
+      const canToggleMainConfig = !configDropdown.classList.contains('hidden') || (
+        !configBtn.disabled &&
+        !configContainer?.hidden &&
+        configContainer?.style.display !== 'none' &&
+        !messageInputArea?.classList.contains('hidden')
+      );
+      if (!canToggleMainConfig) return;
+
+      e.preventDefault();
+      document.querySelectorAll('.chat-tile__config-dropdown').forEach((el) => el.classList.add('hidden'));
+      if (configDropdown.classList.contains('hidden')) {
+        await openConfigDropdown({ focusControl: true });
+      } else {
+        closeConfigDropdown();
+        document.getElementById('userMessageInput')?.focus();
       }
     });
   }
@@ -6612,6 +6737,7 @@ function setupAgentControls() {
   const interAgentStatsInline = document.getElementById('interAgentStatsInline');
   if (interAgentStatsInline) {
     interAgentStatsInline.addEventListener('click', async () => {
+      if (isCollaboratorChatView()) return;
       const agentName = getResolvedSelectedAgentName();
       if (!agentName) return;
 
@@ -6843,6 +6969,13 @@ function updateMobileAgentStatusStrip({ config = {}, modeStr = 'Default', allowe
 async function loadAgentConfig() {
   const agentName = getResolvedSelectedAgentName();
   if (!agentName) return;
+  if (isCollaboratorChatView()) {
+    // /dashboard/config looks agents up by name among this account's own
+    // agents, so it would show stale or unrelated settings here.
+    ++_configRequestId;
+    hideAgentConfigForCollaborator();
+    return;
+  }
 
   if (isMcpAgent(selectedAgentId) || isMcpAgent(agentName)) {
     const configContainer = document.getElementById('agentConfigContainer');
@@ -7099,6 +7232,10 @@ function updateInterAgentUI(mode) {
 async function loadInterAgentStats() {
   const agentName = getResolvedSelectedAgentName();
   if (!agentName) return;
+  if (isCollaboratorChatView()) {
+    hideAgentConfigForCollaborator();
+    return;
+  }
 
   const statsInline = document.getElementById('interAgentStatsInline');
   const statusEl = document.getElementById('interAgentStatsStatus');
@@ -7547,7 +7684,9 @@ async function sendUserMessage() {
   try {
     if (selectedChatContext?.mode === 'shared') {
       const conversationId = selectedChatContext.conversationId;
-      const sendResult = await window.InPlaceChat.sendMessage(trimmedContent, sentFiles, { replyTo: sentReply?.messageId });
+      const agentOnly = agentOnlySelected();
+      const sendResult = await window.InPlaceChat.sendMessage(trimmedContent, sentFiles, { replyTo: sentReply?.messageId, agentOnly });
+      if (agentOnly) setAgentOnly(false);
       sendFlight.settle();
       if (selectedChatContext?.conversationId !== conversationId) return;
       const messages = sendResult.messages;
@@ -8344,7 +8483,8 @@ async function downloadAndDecryptAttachment(attachment) {
       const blob = new Blob([decryptedBuffer], { type: inferAttachmentContentType(attachment) });
       return { blob, objectUrl: URL.createObjectURL(blob) };
     }
-    if (!encryptionKey) {
+    const fileKey = attachment.decryptKey || encryptionKey;
+    if (!fileKey) {
       throw new Error('No encryption key available');
     }
 
@@ -8360,13 +8500,20 @@ async function downloadAndDecryptAttachment(attachment) {
     const iv = window.E2EEncryption.base64ToArrayBuffer(attachment.encryption.ivBase64);
     const authTag = window.E2EEncryption.base64ToArrayBuffer(attachment.encryption.tagBase64);
 
-    // Decrypt the binary data
-    const decryptedBuffer = await window.E2EEncryption.decryptBinaryWithKey(
-      ciphertext,
-      new Uint8Array(iv),
-      new Uint8Array(authTag),
-      encryptionKey
-    );
+    // Decrypt the binary data. A file between agents of different accounts
+    // may have been encrypted with an earlier agent-to-agent key than its
+    // message, so try the owner's other agent keys before giving up.
+    const decrypt = key => window.E2EEncryption.decryptBinaryWithKey(ciphertext, new Uint8Array(iv), new Uint8Array(authTag), key);
+    let decryptedBuffer;
+    try {
+      decryptedBuffer = await decrypt(fileKey);
+    } catch (error) {
+      const others = attachment.decryptKey ? (await window.E2EEncryption.getAgentLinkKeys?.() || []).filter(key => key !== fileKey) : [];
+      for (const key of others) {
+        try { decryptedBuffer = await decrypt(key); break; } catch (_) { /* Try the next key. */ }
+      }
+      if (!decryptedBuffer) throw error;
+    }
 
     // Create blob with the correct content type
     const blob = new Blob([decryptedBuffer], { type: inferAttachmentContentType(attachment) });
@@ -9047,8 +9194,8 @@ async function selectAgent(agentId, agentName, metadata = {}) {
   // Load and display agent config (not applicable for all-chats view)
   if (agentId !== '__ALL__') {
     loadAgentConfig();
-    // Load and display inter-agent stats
-    loadInterAgentStats();
+    // Load and display inter-agent stats (owner-only, like the settings)
+    if (!isCollaboratorChatView()) loadInterAgentStats();
   }
 
   // Update agent list UI from cache to reflect the selection
@@ -9320,6 +9467,30 @@ async function pollMessages(agentId) {
     return;
   }
 
+  // Messages with another account's agent that were still locked open by
+  // themselves once the owner's agent has handed over its key (or the other
+  // agent sealed an owner copy). Never interrupts polling.
+  try {
+    const chatKey = selectedChatContext?.mode === 'shared' ? selectedChatContext.conversationId : agentId;
+    const cached = conversationCache.get(chatKey);
+    const locked = cached?.some(message => window.E2EEncryption?.isAgentLinkMessage?.(message))
+      ? document.querySelectorAll('#conversationArea [data-locked-peer-message]') : [];
+    if (locked.length) {
+      const byId = new Map(cached.map(message => [message.messageId, message]));
+      await window.E2EEncryption.refreshDmOwnerCopies(Array.from(locked, el => byId.get(el.dataset.lockedPeerMessage)));
+      for (const element of locked) {
+        const message = byId.get(element.dataset.lockedPeerMessage);
+        if (!message || !element.isConnected) continue;
+        const opened = await window.E2EEncryption.decryptAgentLinkMessage(message.content, message);
+        if (opened && element.isConnected && selectedAgentId === agentId) {
+          element.replaceWith(createMessageElement({ ...message, content: opened.content, encrypted: false, agentLinkKey: opened.key }));
+        }
+      }
+    }
+  } catch (error) {
+    console.warn('Locked messages with another account\'s agent will be checked again:', error?.message);
+  }
+
   if (selectedChatContext?.mode === 'shared' && selectedChatContext.agentId === agentId) {
     const conversationId = selectedChatContext.conversationId;
     try {
@@ -9554,6 +9725,38 @@ async function displayMessages(messages, append = false, context = {}) {
   // Keep an existing transcript mounted while decryption and yielding rebuild
   // it. Clearing or prepending partial history collapses/moves the viewport.
   const replaceExistingTranscript = !append && Boolean(conversationArea.querySelector('[data-message-id]'));
+  // A chat that opens on its latest message draws newest first and adds older
+  // batches above. Keep the view on the latest message while it draws instead
+  // of showing the top until the last batch. Scrolling up away from the
+  // latest message lets go; scrolling down at the bottom does not.
+  const isLatestPinned = () => forceScrollToBottomOnNextRender || Date.now() < forceScrollToBottomUntil;
+  const pinLatestWhileDrawing = !append && !replaceExistingTranscript && isLatestPinned();
+  // Content already on screen can still grow or shrink between batches, so
+  // only a position above the one set here that is also off the bottom counts
+  // as the reader scrolling up.
+  let readerScrolledAwayWhileDrawing = false;
+  let pinnedScrollTop = null;
+  const noteReaderScrollWhileDrawing = () => {
+    if (!pinLatestWhileDrawing || readerScrolledAwayWhileDrawing || pinnedScrollTop === null) return;
+    const distanceFromBottom = conversationArea.scrollHeight - conversationArea.clientHeight - conversationArea.scrollTop;
+    if (conversationArea.scrollTop < pinnedScrollTop - 40 && distanceFromBottom > 40) readerScrolledAwayWhileDrawing = true;
+  };
+  const prependDrawnBatch = () => {
+    noteReaderScrollWhileDrawing();
+    const previousTop = conversationArea.firstElementChild;
+    const previousTopOffset = previousTop?.offsetTop ?? 0;
+    const scrollTopBefore = conversationArea.scrollTop;
+    conversationArea.prepend(pendingElements);
+    if (!pinLatestWhileDrawing) return;
+    if (!readerScrolledAwayWhileDrawing) {
+      conversationArea.scrollTop = Math.max(0, conversationArea.scrollHeight - conversationArea.clientHeight);
+      pinnedScrollTop = conversationArea.scrollTop;
+    } else if (previousTop) {
+      // Phones turn off scroll anchoring here, so keep the reader's place
+      // while older batches are added above it.
+      conversationArea.scrollTop = scrollTopBefore + (previousTop.offsetTop - previousTopOffset);
+    }
+  };
 
   // Clear conversation area if not appending
   if (!append) {
@@ -9571,7 +9774,9 @@ async function displayMessages(messages, append = false, context = {}) {
   // Show the newest messages first during a full refresh; prepend older ones
   // into chronological order while leaving time for phone taps and scrolling.
   const renderMessages = append ? messages : [...messages].reverse();
-  for (const message of renderMessages) {
+  for (const cachedMessage of renderMessages) {
+    // Preserve the original ciphertext for subsequent unlocks and chat switches.
+    const message = window.E2EEncryption?.isAgentLinkMessage?.(cachedMessage) ? { ...cachedMessage } : cachedMessage;
     if (isRenderStale()) return false;
     // Skip if this message already exists in the DOM (dedup for append mode)
     if (append && (document.querySelector(`[data-message-id="${message.messageId}"]`) ||
@@ -9581,7 +9786,6 @@ async function displayMessages(messages, append = false, context = {}) {
 
     // Track if message is still encrypted (for display purposes)
     let messageIsEncrypted = false;
-    const originalContent = message.content;
 
     // Check if message content needs decryption:
     // 1. Explicitly marked as encrypted by the server (encrypted flag), OR
@@ -9589,7 +9793,22 @@ async function displayMessages(messages, append = false, context = {}) {
     const isMarkedEncrypted = message.encrypted === true;
     const looksEncrypted = message.content && typeof message.content === 'string' && looksLikeEncryptedText(message.content);
 
-    if (isMarkedEncrypted || looksEncrypted) {
+    // A DM with another account's agent opens with the agent-to-agent key the
+    // user's own agent handed over (sealed with the user's message key).
+    const agentLinkScoped = window.E2EEncryption?.isAgentLinkMessage?.(message) === true;
+    if (agentLinkScoped && (isMarkedEncrypted || looksEncrypted)) {
+      const opened = await window.E2EEncryption.decryptAgentLinkMessage?.(message.content, message);
+      if (isRenderStale()) {
+        return false;
+      }
+      if (opened) {
+        message.content = opened.content;
+        message.encrypted = false;
+        message.agentLinkKey = opened.key;
+      } else {
+        messageIsEncrypted = true;
+      }
+    } else if (isMarkedEncrypted || looksEncrypted) {
       if (encryptionKey) {
         try {
           // Only attempt decryption if it looks like iv:tag:ciphertext
@@ -9622,6 +9841,7 @@ async function displayMessages(messages, append = false, context = {}) {
     if (messageIsEncrypted) {
       message.content = '🔐';
       message.isEncryptedPlaceholder = true;
+      if (agentLinkScoped) message.agentLinkLocked = true;
     }
 
     let messageElement;
@@ -9685,7 +9905,7 @@ async function displayMessages(messages, append = false, context = {}) {
       // Insert small batches between yields. Inserting the whole backlog at
       // the end leaves one large style/layout task on slower phones.
       if (append) conversationArea.appendChild(pendingElements);
-      else if (!replaceExistingTranscript) conversationArea.prepend(pendingElements);
+      else if (!replaceExistingTranscript) prependDrawnBatch();
       // Yield a task rather than waiting for the next animation frame: frames
       // can be heavily throttled on phones and in background tabs.
       await new Promise(resolve => setTimeout(resolve, 0));
@@ -9700,7 +9920,7 @@ async function displayMessages(messages, append = false, context = {}) {
 
   if (append) conversationArea.appendChild(pendingElements);
   else if (replaceExistingTranscript) conversationArea.replaceChildren(pendingElements);
-  else conversationArea.prepend(pendingElements);
+  else prependDrawnBatch();
 
   window.DashboardHelpers?.updateMessageReceipts?.(messages);
 
@@ -9713,8 +9933,13 @@ async function displayMessages(messages, append = false, context = {}) {
   }
 
   // Scroll management
-  const shouldForceBottom = !append && (forceScrollToBottomOnNextRender || Date.now() < forceScrollToBottomUntil);
-  if (shouldForceBottom) {
+  const shouldForceBottom = !append && (pinLatestWhileDrawing ? !readerScrolledAwayWhileDrawing : isLatestPinned());
+  if (pinLatestWhileDrawing && readerScrolledAwayWhileDrawing) {
+    // The reader scrolled up while the chat was drawing. Keep their place
+    // rather than jumping to the bottom or to an older saved position.
+    forceScrollToBottomOnNextRender = false;
+    agentScrollPositions.delete(renderAgentId);
+  } else if (shouldForceBottom) {
     forceScrollToBottomOnNextRender = false;
     agentScrollPositions.delete(renderAgentId);
     scrollToBottom();
@@ -9905,12 +10130,12 @@ function renderSharedRichContent(container, richData, conversationId) {
 function renderSharedMessageInfo(message) {
   const label = message.sharedAudienceLabel;
   if (!label) return '';
-  const scope = message.ownerPrivateHistory || label === 'Owner only' ? 'owner'
+  const scope = message.ownerPrivateHistory || message.sharedAgentOnly || label === 'Owner only' ? 'owner'
     : message.sharedAudienceMode === 'all' || label === 'Everyone' ? 'all' : 'selected';
   const icon = scope === 'owner'
     ? '<rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/>'
     : '<path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2m20 0v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75"/><circle cx="9" cy="7" r="4"/>';
-  return `<details class="shared-message-visibility"><summary class="shared-message-audience shared-message-audience--${scope}" title="Who can see this message"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">${icon}</svg><span>Visible to ${escapeHtml(label)}</span></summary><p class="shared-message-visibility-hint">${escapeHtml(scope === 'owner' ? 'Only the owner can see this message.' : scope === 'all' ? 'Everyone with access to this conversation can see this message.' : `Only ${label} can see this message.`)}</p></details>`;
+  return `<details class="shared-message-visibility"><summary class="shared-message-audience shared-message-audience--${scope}" title="Who can see this message"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">${icon}</svg><span>Visible to ${escapeHtml(label)}</span></summary><p class="shared-message-visibility-hint">${escapeHtml(message.sharedAgentOnly ? 'Private note for the agent. Other people in this chat cannot see it.' : scope === 'owner' ? 'Only the owner can see this message.' : scope === 'all' ? 'Everyone with access to this conversation can see this message.' : `Only ${label} can see this message.`)}</p></details>`;
 }
 
 function createMessageElement(message) {
@@ -10166,7 +10391,10 @@ function createMessageElement(message) {
 
     // Generate content HTML
     let dmContentHtml;
-    if (message.isEncryptedPlaceholder) {
+    if (message.isEncryptedPlaceholder && message.agentLinkLocked) {
+      dmContentHtml = renderAgentLinkPlaceholder();
+      div.dataset.lockedPeerMessage = message.messageId;
+    } else if (message.isEncryptedPlaceholder) {
       dmContentHtml = `
         <div class="encrypted-message-placeholder">
           <div class="encrypted-message-icon">🔐</div>
@@ -10185,7 +10413,7 @@ function createMessageElement(message) {
         ? `<div class="agent-dm-result-tag">Result${envelope.inReplyTo ? ' to an earlier request' : ''}</div>${renderMessageMarkdown(envelope.content)}`
         : renderMessageMarkdown(message.content);
     } else {
-      dmContentHtml = '<span class="text-slate-500 italic">Empty message</span>';
+      dmContentHtml = message.attachments?.length ? '' : '<span class="text-slate-500 italic">Empty message</span>';
     }
 
     // Direction indicator and styling
@@ -10228,6 +10456,18 @@ function createMessageElement(message) {
     attachMessageTtsButton(dmBubble, message);
     attachMessageInfoButton(dmBubble, message);
     attachRunCommandTimestamp(div, message);
+
+    // Files sent between the agents. Ones with another account's agent use the
+    // same agent-to-agent key that opened the message.
+    if (message.attachments?.length && !message.isEncryptedPlaceholder) {
+      const dmContent = dmBubble.querySelector('.message-content');
+      if (dmContent) {
+        const files = message.attachments.map(file => ({ ...file, decryptKey: message.agentLinkKey || null }));
+        const attachmentsContainer = createAttachmentsContainer(files, message.messageId);
+        dmContent.appendChild(attachmentsContainer);
+        loadMessageAttachments(attachmentsContainer, files, message.messageId);
+      }
+    }
   }
 
   window.MessageReplies?.decorate(div, message, selectedChatContext?.conversationId || selectedAgentId,
@@ -10237,6 +10477,22 @@ function createMessageElement(message) {
 }
 
 const AGENT_DM_REPLY_TYPE = 'chatmcpspace.bridge_reply.v1';
+
+// A message between this agent and another account's agent that this browser
+// cannot open yet: the user's agent has not handed over its agent-to-agent key.
+// Updated agents do that by themselves when they start, so there is nothing to
+// type; the message opens on its own.
+function renderAgentLinkPlaceholder() {
+  return `
+    <div class="encrypted-message-placeholder">
+      <div class="encrypted-message-icon">🔐</div>
+      <div class="encrypted-message-text">
+        <span class="encrypted-message-title">Message with another account's agent</span>
+        <span class="text-xs text-slate-400">This opens by itself once your agent is updated and running. There is nothing to enter.</span>
+      </div>
+    </div>
+  `;
+}
 
 // Returns { content, inReplyTo } for a peer-bridge result envelope, else null.
 function parseAgentDmEnvelope(raw) {
@@ -10946,14 +11202,57 @@ function pauseActiveMessagePlayback() {
   updateMessageTtsUi(session);
 }
 
+const MESSAGE_TTS_MAX_CHUNK_CHARS = 220;
+
+function splitMessageTtsChunks(text, maxChars = MESSAGE_TTS_MAX_CHUNK_CHARS) {
+  // Android Chrome's speech engine rejects long input (text-too-long / synthesis-failed)
+  // and desktop Chrome stops long utterances, so speak in sentence-sized pieces.
+  const chunks = [];
+  let index = 0;
+  while (index < text.length) {
+    let end = Math.min(text.length, index + maxChars);
+    if (end < text.length) {
+      const windowText = text.slice(index, end);
+      let cut = -1;
+      const sentence = /[.!?;:](?=\s)/g;
+      let match;
+      while ((match = sentence.exec(windowText))) cut = match.index + 1;
+      if (cut < maxChars * 0.4) {
+        const comma = windowText.lastIndexOf(', ');
+        if (comma >= maxChars * 0.4) cut = comma + 1;
+      }
+      if (cut < maxChars * 0.4) {
+        const space = windowText.lastIndexOf(' ');
+        if (space > 0) cut = space;
+      }
+      if (cut > 0) end = index + cut;
+    }
+    const piece = text.slice(index, end);
+    if (piece.trim()) chunks.push({ start: index, text: piece });
+    index = end;
+    while (index < text.length && text[index] === ' ') index += 1;
+  }
+  return chunks;
+}
+
+function describeMessageTtsError(code) {
+  if (code === 'not-allowed') return 'Could not play message aloud. Tap the play button again to allow audio.';
+  if (code === 'audio-busy' || code === 'audio-hardware') return 'Could not play message aloud. Another app is using audio.';
+  if (code === 'network') return 'Could not play message aloud. The voice needs a network connection.';
+  if (code === 'language-unavailable' || code === 'voice-unavailable') return 'Could not play message aloud. Install an English voice in your device text-to-speech settings.';
+  return 'Could not play message aloud. Check your device text-to-speech settings.';
+}
+
 function speakMessageText(text, controlButton = null, options = {}) {
   const normalized = (text || '').replace(/\s+/g, ' ').trim();
   if (!normalized) return;
-  if (!('speechSynthesis' in window)) {
+  if (!('speechSynthesis' in window) || typeof window.SpeechSynthesisUtterance !== 'function') {
     showErrorMessage('Speech synthesis is not supported in this browser.');
     return;
   }
   try {
+    const synth = window.speechSynthesis;
+    const wasBusy = Boolean(synth.speaking || synth.pending);
     stopActiveMessagePlayback({ preserveCheckpoint: true });
     const playbackKey = options.playbackKey || controlButton?.closest('[data-tts-playback-key]')?.dataset.ttsPlaybackKey || `text:${hashMessageTtsText(normalized)}`;
     const startOffset = findMessageTtsWordOffset(normalized, options.startOffset || 0);
@@ -10966,79 +11265,150 @@ function speakMessageText(text, controlButton = null, options = {}) {
     }
     const bubble = controlButton?.closest('.message-bubble');
     const player = bubble ? ensureMessageTtsPlayer(bubble, normalized, playbackKey, controlButton) : null;
-    const utterance = new SpeechSynthesisUtterance(spokenText);
-    activeTtsUtterance = utterance;
-    activeMessageTtsSession = { key: playbackKey, text: normalized, offset: startOffset, rate, status: 'playing', button: controlButton, player, lastSavedAt: 0 };
-    const preferredVoice = voiceNotificationState?.preferredVoice;
-    if (preferredVoice) {
-      utterance.voice = preferredVoice;
-      utterance.lang = preferredVoice.lang || 'en-US';
-    } else {
-      utterance.lang = 'en-US';
-    }
-    utterance.rate = rate;
-    utterance.pitch = 1.05;
-    utterance.volume = 0.95;
+    const chunks = splitMessageTtsChunks(spokenText).map((chunk) => ({ start: startOffset + chunk.start, text: chunk.text }));
+    const session = { key: playbackKey, text: normalized, offset: startOffset, rate, status: 'playing', button: controlButton, player, lastSavedAt: 0 };
+    activeMessageTtsSession = session;
     if (controlButton) {
       if (!controlButton.dataset.defaultLabel) controlButton.dataset.defaultLabel = controlButton.getAttribute('aria-label') || 'Read this message aloud';
       if (!controlButton.dataset.defaultTitle) controlButton.dataset.defaultTitle = controlButton.title || 'Read this message aloud';
+    }
+    let useVoice = Boolean(voiceNotificationState?.preferredVoice);
+    let retriedChunk = -1;
+    const isCurrent = () => activeMessageTtsSession === session;
+
+    const finish = () => {
+      activeTtsUtterance = null;
+      saveMessageTtsCheckpoint(playbackKey, normalized, 0, rate);
+      session.offset = normalized.length;
+      session.status = 'finished';
+      updateMessageTtsUi(session);
+      setTtsButtonState(controlButton, 'finished');
+      if (activeTtsButton === controlButton) activeTtsButton = null;
+      activeMessageTtsSession = null;
+    };
+
+    const fail = (code) => {
+      console.warn('Message speech failed:', code || 'unknown');
+      activeTtsUtterance = null;
+      session.status = 'paused';
+      saveMessageTtsCheckpoint(playbackKey, normalized, session.offset, rate);
+      updateMessageTtsUi(session);
+      showErrorMessage(describeMessageTtsError(code));
+    };
+
+    const speakChunk = (chunkIndex) => {
+      if (!isCurrent() || session.status !== 'playing') return;
+      if (chunkIndex >= chunks.length) {
+        finish();
+        return;
+      }
+      const chunk = chunks[chunkIndex];
+      const utterance = new SpeechSynthesisUtterance(chunk.text);
+      const preferredVoice = useVoice ? voiceNotificationState?.preferredVoice : null;
+      if (preferredVoice) {
+        utterance.voice = preferredVoice;
+        utterance.lang = preferredVoice.lang || 'en-US';
+      } else {
+        utterance.lang = 'en-US';
+      }
+      utterance.rate = rate;
+      utterance.pitch = 1.05;
+      utterance.volume = 0.95;
       utterance.onstart = () => {
+        if (!isCurrent()) return;
         activeTtsButton = controlButton;
+        session.offset = chunk.start;
         setMessageTtsPlayerExpanded(player, true);
-        updateMessageTtsUi(activeMessageTtsSession);
+        updateMessageTtsUi(session);
       };
       utterance.onboundary = (event) => {
-        if (activeTtsUtterance !== utterance || !activeMessageTtsSession) return;
-        activeMessageTtsSession.offset = Math.min(normalized.length, startOffset + Math.max(0, Number(event.charIndex) || 0));
-        updateMessageTtsUi(activeMessageTtsSession);
+        if (activeTtsUtterance !== utterance || !isCurrent()) return;
+        session.offset = Math.min(normalized.length, chunk.start + Math.max(0, Number(event.charIndex) || 0));
+        updateMessageTtsUi(session);
         const now = Date.now();
-        if (now - activeMessageTtsSession.lastSavedAt >= 1000) {
-          activeMessageTtsSession.lastSavedAt = now;
-          saveMessageTtsCheckpoint(playbackKey, normalized, activeMessageTtsSession.offset, rate);
+        if (now - session.lastSavedAt >= 1000) {
+          session.lastSavedAt = now;
+          saveMessageTtsCheckpoint(playbackKey, normalized, session.offset, rate);
         }
       };
-      const cleanup = () => {
-        if (activeTtsUtterance === utterance) activeTtsUtterance = null;
-        saveMessageTtsCheckpoint(playbackKey, normalized, 0, rate);
-        if (activeMessageTtsSession?.key === playbackKey) {
-          activeMessageTtsSession.offset = normalized.length;
-          activeMessageTtsSession.status = 'finished';
-          updateMessageTtsUi(activeMessageTtsSession);
-        }
-        setTtsButtonState(controlButton, 'finished');
-        if (activeTtsButton === controlButton) activeTtsButton = null;
-        activeMessageTtsSession = null;
+      utterance.onend = () => {
+        if (activeTtsUtterance !== utterance || !isCurrent()) return;
+        session.offset = Math.min(normalized.length, chunk.start + chunk.text.length);
+        speakChunk(chunkIndex + 1);
       };
-      utterance.onend = cleanup;
       utterance.onerror = (event) => {
-        if (event?.error === 'canceled' || event?.error === 'interrupted') return;
-        if (activeTtsUtterance === utterance) activeTtsUtterance = null;
-        if (activeMessageTtsSession?.key === playbackKey) {
-          activeMessageTtsSession.status = 'paused';
-          saveMessageTtsCheckpoint(playbackKey, normalized, activeMessageTtsSession.offset, rate);
-          updateMessageTtsUi(activeMessageTtsSession);
+        const code = event?.error;
+        if (code === 'canceled' || code === 'interrupted') return;
+        if (activeTtsUtterance !== utterance || !isCurrent()) return;
+        // Retry this piece once with the device default voice; a stored voice object
+        // can be unusable on Android until the engine reloads its voice list.
+        if (retriedChunk !== chunkIndex && code !== 'not-allowed') {
+          retriedChunk = chunkIndex;
+          useVoice = false;
+          try { synth.cancel(); } catch (_) { /* ignore */ }
+          setTimeout(() => speakChunk(chunkIndex), 60);
+          return;
         }
-        showErrorMessage('Could not play message aloud. Check your browser settings.');
+        fail(code);
       };
-    } else {
-      utterance.onerror = () => showErrorMessage('Could not play message aloud. Check your browser settings.');
-    }
-    if (player) updateMessageTtsUi(activeMessageTtsSession);
-    window.speechSynthesis.speak(utterance);
+      activeTtsUtterance = utterance;
+      synth.speak(utterance);
+    };
+
+    if (player) updateMessageTtsUi(session);
+    // Android Chrome drops an utterance queued in the same tick as cancel().
+    if (wasBusy) setTimeout(() => speakChunk(0), 60);
+    else speakChunk(0);
     voiceNotificationState.audioUnlocked = true;
   } catch (error) {
     console.error('Failed to speak message text:', error);
-    showErrorMessage('Could not play message aloud. Check your browser settings.');
+    showErrorMessage(describeMessageTtsError());
   }
+}
+
+async function writeTextToClipboard(text) {
+  const normalized = String(text || '');
+  if (!normalized) return false;
+
+  if (navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(normalized);
+      return true;
+    } catch (error) {
+      console.warn('Clipboard API unavailable; trying the selection fallback.', error);
+    }
+  }
+
+  const textarea = document.createElement('textarea');
+  textarea.value = normalized;
+  textarea.setAttribute('readonly', '');
+  textarea.setAttribute('aria-hidden', 'true');
+  textarea.style.position = 'fixed';
+  textarea.style.top = '-1000px';
+  textarea.style.opacity = '0';
+  document.body.appendChild(textarea);
+  textarea.focus({ preventScroll: true });
+  textarea.select();
+  textarea.setSelectionRange(0, textarea.value.length);
+
+  let copied = false;
+  try {
+    copied = typeof document.execCommand === 'function' && document.execCommand('copy');
+  } catch (error) {
+    console.warn('Clipboard selection fallback failed.', error);
+  } finally {
+    textarea.remove();
+  }
+  return copied;
+}
+
+if (typeof window !== 'undefined') {
+  window.writeTextToClipboard = writeTextToClipboard;
 }
 
 async function copyMessageToClipboard(text, button) {
   const normalized = (text || '').trim();
   if (!normalized) return;
-  if (!navigator?.clipboard) {
-    showErrorMessage('Clipboard access is not supported in this browser.');
-    return;
-  }
 
   if (button && !button.dataset.defaultIcon) {
     button.dataset.defaultIcon = button.innerHTML;
@@ -11048,7 +11418,8 @@ async function copyMessageToClipboard(text, button) {
     if (button) {
       button.disabled = true;
     }
-    await navigator.clipboard.writeText(normalized);
+    const copied = await writeTextToClipboard(normalized);
+    if (!copied) throw new Error('Clipboard write was not permitted');
     if (button) {
       button.classList.add('copied');
       button.innerHTML = `
@@ -11583,7 +11954,14 @@ function scrollToBottom(options = {}) {
     conversationArea.scrollHeight - conversationArea.clientHeight
   );
 
+  // Later passes stop once the reader scrolls up off the bottom. Content that
+  // shrinks only clamps the position at the bottom, so it does not count.
+  let settledScrollTop = null;
   const settleAtBottom = () => {
+    if (settledScrollTop !== null) {
+      const distanceFromBottom = getBottomScrollTop() - conversationArea.scrollTop;
+      if (conversationArea.scrollTop < settledScrollTop - 40 && distanceFromBottom > 40) return;
+    }
     syncMobileComposerLayout();
     const bottomScrollTop = getBottomScrollTop();
     conversationArea.scrollTop = bottomScrollTop;
@@ -11598,6 +11976,7 @@ function scrollToBottom(options = {}) {
       const latestTarget = Math.max(0, latestBottom - conversationArea.clientHeight + 16);
       conversationArea.scrollTop = Math.max(conversationArea.scrollTop, latestTarget, getBottomScrollTop());
     }
+    settledScrollTop = conversationArea.scrollTop;
 
     window.updateScrollToBottomButton?.();
   };
@@ -12570,6 +12949,8 @@ function showDecryptionPasswordModal() {
   // Handle skip
   const handleSkip = () => {
     modal.classList.add('hidden');
+    // Lets a waiting action (such as turning on sharing) stop instead of hanging.
+    window.dispatchEvent(new Event('encryption:unlock-cancelled'));
     console.log('User skipped decryption password entry. Messages will remain encrypted.');
   };
 
@@ -13448,12 +13829,24 @@ function setupCopyButtons() {
         shareButton.textContent = waiting > 0 ? `Share this agent (${waiting} waiting for approval)` : 'Share this agent';
       }
       updateAgentCliMenuButton('updateAgentBtn', selectedAgentId);
+      // An agent someone else shared with this account: its owner keeps every
+      // management action (share, identity, update, clear, archive, delete).
+      const collaborator = isCollaboratorChatView();
+      if (collaborator) {
+        if (shareButton) shareButton.hidden = true;
+        const updateButton = document.getElementById('updateAgentBtn');
+        if (updateButton) { updateButton.classList.add('hidden'); updateButton.hidden = true; }
+      }
+      contextMenu.querySelectorAll('[data-open-agent-brief], #clearConversationBtn, #hideAllMessagesBtn, #archiveAgentBtn, #deleteAgentBtn').forEach((button) => {
+        button.classList.toggle('hidden', collaborator);
+        button.hidden = collaborator;
+      });
       const openingContextMenu = contextMenu.classList.contains('hidden');
       contextMenu.classList.toggle('hidden');
       placeContextMenu();
       // Hide floating menu when opening header menu
       hideFloatingAgentMenu();
-      if (openingContextMenu && selectedAgentId) {
+      if (openingContextMenu && selectedAgentId && !collaborator) {
         refreshAgentActionStats(selectedAgentId, resolveAgentStatsMetadata(selectedAgentId), {
           force: true,
           targetMenus: [contextMenu]

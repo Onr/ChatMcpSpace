@@ -1,7 +1,7 @@
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { options, metadataSession, bundledGeminiModels } = require('../../scripts/discover-provider-models');
+const { options, metadataSession, bundledGeminiModels, resolveCodexBin } = require('../../scripts/discover-provider-models');
 test('catalog normalization keeps IDs separate from labels and rejects terminal formatting', () => {
   expect(options([{ slug: 'gpt-future', display_name: 'Future model' }, { id: '--header--' }]))
     .toEqual([{ value: 'gpt-future', label: 'Future model' }]);
@@ -37,4 +37,26 @@ test('Gemini metadata can be read without executing the CLI or starting OAuth', 
     fs.writeFileSync(path.join(core, 'dist/src/config/models.js'), "export const MODEL = 'gemini-future'; const prefix='gemini-3-'; const embedding='gemini-embedding-001';");
     expect(bundledGeminiModels(bin)).toEqual([{ value: 'gemini-future', label: 'gemini-future' }]);
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('Codex discovery selects the newest executable instead of the first PATH entry', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-resolution-'));
+  const oldBin = path.join(dir, 'old', 'codex');
+  const newBin = path.join(dir, 'new', 'codex');
+  try {
+    fs.mkdirSync(path.dirname(oldBin), { recursive: true });
+    fs.mkdirSync(path.dirname(newBin), { recursive: true });
+    fs.writeFileSync(oldBin, '#!/bin/sh\n');
+    fs.writeFileSync(newBin, '#!/bin/sh\n');
+    fs.chmodSync(oldBin, 0o755);
+    fs.chmodSync(newBin, 0o755);
+    const versions = new Map([[oldBin, 'codex-cli 0.166.0'], [newBin, 'codex-cli 0.167.2']]);
+
+    await expect(resolveCodexBin({ PATH: `${path.dirname(oldBin)}${path.delimiter}${path.dirname(newBin)}` }, {
+      home: '',
+      probeVersion: async bin => versions.get(bin)
+    })).resolves.toBe(newBin);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

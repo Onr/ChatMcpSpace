@@ -77,7 +77,7 @@ test('a guest invitation preview names the owner and conversation before joining
   expect(dom.window.document.querySelector('.guest-eyebrow').textContent).toBe('Alex invited you');
   expect(dom.window.document.getElementById('guestUnlockTitle').textContent).toBe('Join Design Agent');
   expect(dom.window.document.getElementById('guestUnlockPanel').textContent).toContain('The owner can read messages in this chat.');
-  expect(dom.window.document.getElementById('guestStatus').textContent).toContain('separate guest access code');
+  expect(dom.window.document.getElementById('guestStatus').textContent).toContain('Enter the password Alex gave you');
   dom.window.close();
 });
 

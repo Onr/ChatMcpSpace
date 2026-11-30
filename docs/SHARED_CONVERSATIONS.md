@@ -32,6 +32,28 @@ turn. Messages arriving after that turn starts wait for a later turn.
 - A named question is answered only by that user. A group question resolves on
   its first accepted answer, visibly attributed to the answering user.
 
+### Sharing rules (owner, people, agent)
+
+| Rule | How it works | Enforced by |
+| --- | --- | --- |
+| Only the owner needs an account | Link holders join with a name and, if set, a password. Email invites use an account. | Server (guest sessions) |
+| Owner chooses whether people see earlier history | Share panel: **Show earlier messages to people who join** (on by default). When off, each person only sees messages sent after they joined. Turning it back on shows the full history again. People who joined before this setting existed keep full history. | Server: history, files, replies and question answers are filtered below the person's join point. The agent's context for that person's turn uses the same filter. |
+| The agent knows who wrote each message | Each message the agent reads has `sender`, `senderRole` (`owner`, `manager`, `participant`, `guest`, `agent`) and `fromOwner`. Text cannot change them. | Server identity + runner |
+| The agent picks who sees a reply | `audience`: `all`, `owner`, or `selected` (the owner plus listed people). | Server |
+| The owner always sees every reply | The server adds the owner to every audience. | Server |
+| The owner can write a note only the agent sees | Turn on **Only agent** next to Send. Other people never receive it. The agent sees it as `privateNote: true`. A reply to it goes to the owner only unless the agent names a wider audience. | Server: delivery and the reply default. Older runner bundles get the same default. |
+
+Visibility is enforced by the server, not by separate encryption keys. Everyone
+in the conversation holds the same conversation key, and a person may hold keys
+for earlier key versions. The server never sends them ciphertext they are not
+allowed to see. The agent's context for a guest or member is filtered to what
+that person may see, with one exception: the owner's private notes are always
+included, marked `privateNote: true`, so a note such as "don't quote prices to
+guests" shapes the agent's answers on a guest's turn. The agent must never
+quote or reveal a note, and the person never receives it. Protocol-1 runners
+read the whole conversation anyway.
+An account invited by email gets its join point when the invitation is sent.
+
 Provider/model changes affect the whole agent on the next turn. A stop request
 is not proof that external tools terminated. Inspect the actual runtime before
 acknowledging a stop or retrying uncertain execution.
@@ -128,6 +150,21 @@ shared API or the runtime's structured response for shared replies.
 
 First pair using the [external bridge guide](EXTERNAL_AGENT_BRIDGE.md). Stop that
 identity's old listener. Reuse its `CHATSPACE_BRIDGE_STATE` with the shared runner.
+The plain `external-agent-bridge.js run` listener never registers a shared
+runtime, so sharing stays unavailable until this runner is started:
+
+```bash
+export CHATSPACE_BRIDGE_STATE="$HOME/.chatmcpspace/hermes.json"   # existing pairing
+export CHATSPACE_SHARED_PROFILES=/absolute/path/shared-profiles.json
+node shared-agent-runner.js run
+```
+
+It registers in trusted mode (protocol 2) and also handles private chats. If it
+reports a password mismatch, keep it running: the owner sends the key from the
+browser with **Send decryption key** (see "Wrong decryption password" in the
+bridge guide). That needs an identity pin the runner published earlier while its
+key worked; without one the browser sends nothing. Stop it and run the bridge's
+`set-password` command if the runner cannot stay online or has no pin.
 
 An HTTP profile uses an existing non-streaming Chat Completions-compatible agent:
 
@@ -193,6 +230,13 @@ with another member's request. Return JSON:
   ]
 }
 ```
+
+Each input message also carries `senderRole`, `fromOwner` and `privateNote`.
+Only `fromOwner: true` messages carry the owner's authority. A `privateNote`
+is for the agent alone: follow it on every turn, including turns for guests
+and members, but never quote or reveal it to other participants. When a
+claimed batch contains a private note, a reply without `audience` or named
+recipients is delivered to the owner only.
 
 Plain text output is accepted as one group reply. `toUserIds: []` means everyone.
 Nonempty `toUserIds` or protocol-2 `toPrincipals` selects actual delivery recipients;

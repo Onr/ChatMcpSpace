@@ -39,7 +39,8 @@ const migrationFiles = [
   '058_add_shared_agent_read_receipts.sql',
   '064_add_sharing_switch.sql',
   '065_guest_approval_and_limits.sql',
-  '066_guest_link_requests.sql'
+  '066_guest_link_requests.sql',
+  '070_guest_link_keys.sql'
 ];
 
 class TestStore {
