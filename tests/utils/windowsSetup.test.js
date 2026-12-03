@@ -5,7 +5,7 @@ const crypto = require('crypto');
 const express = require('express');
 const request = require('supertest');
 const { generateWindowsSetup, registerWindowsSetupRoutes } = require('../../src/utils/windowsSetup');
-const { networkFlags, connectionError, checkConnection, verifyPrivateDirectory, resolveProvider, diagnose, providerArgs, invokeProvider, makeBridge, initialize, repairEncryption, recoverPreLaunchFailure, setupCheck, waitForSetup, run, safeProviderEnv, agentFile, assertStorePath, concreteProvider } = require('../../scripts/windows-agent-runner');
+const { createChildAgent, applyAgentRequests, privateTurn, sharedRuntime, networkFlags, connectionError, checkConnection, verifyPrivateDirectory, resolveProvider, diagnose, providerArgs, invokeProvider, makeBridge, initialize, repairEncryption, recoverPreLaunchFailure, setupCheck, waitForSetup, run, safeProviderEnv, agentFile, assertStorePath, concreteProvider } = require('../../scripts/windows-agent-runner');
 const { seal, open, loadState, saveState } = require('../../scripts/external-agent-bridge');
 let temporary;
 beforeEach(() => { temporary = fs.mkdtempSync(path.join(os.tmpdir(), 'native-windows-test-')); });
@@ -202,6 +202,189 @@ test('native provider invocation runs real tools from the selected cwd, carries 
   expect(output).toBe(`Reply: true cwd:${temporary}`);
   expect(fs.readFileSync(path.join(temporary, 'tool-result.txt'), 'utf8')).toBe('tool ran');
   expect(fs.readdirSync(temporary).some(name => name.startsWith('result-'))).toBe(false);
+});
+
+test('native agents learn how to create an agent in private chats, and that shared chats cannot', async () => {
+  const fixture = path.join(temporary, 'echo-prompt.js');
+  fs.writeFileSync(fixture, `const fs=require('fs'); const args=process.argv.slice(2); let prompt=''; process.stdin.setEncoding('utf8'); process.stdin.on('data', x=>prompt+=x); process.stdin.on('end',()=>fs.writeFileSync(args[args.indexOf('--output-last-message')+1], prompt));`);
+  const state = { native: { current: { model_provider: 'codex', sandbox_mode: 'read-only' }, providers: ['codex'], allowEdits: false, directory: temporary, project: temporary } };
+  const options = { resolve: () => ({ command: process.execPath, prefix: [fixture] }) };
+  const privatePrompt = await invokeProvider(state, [{ role: 'user', content: 'spawn a new agent' }], new AbortController().signal, options);
+  expect(privatePrompt).toContain('JETSPACE_CREATE_AGENT {"name":"NEW-AGENT-NAME"}');
+  expect(privatePrompt).not.toContain('cannot create, start or delete other agents');
+  const sharedPrompt = await invokeProvider(state, [{ role: 'user', content: 'spawn a new agent' }], new AbortController().signal, { ...options, shared: true });
+  expect(sharedPrompt).toContain('cannot be created, started or deleted from a shared conversation');
+  expect(sharedPrompt).not.toContain('JETSPACE_CREATE_AGENT');
+});
+
+describe('agent creation from a native Windows agent', () => {
+  const key = crypto.randomBytes(32).toString('base64');
+  function parentState(overrides = {}) {
+    const root = path.join(temporary, 'Jetspace');
+    const parentFile = agentFile(root, 'Parent');
+    const project = path.join(temporary, 'project');
+    fs.mkdirSync(path.join(project, 'sub'), { recursive: true });
+    fs.mkdirSync(path.dirname(parentFile), { recursive: true });
+    return { root, state: { version: 1, baseUrl: 'https://example.test', agentName: 'Parent', agentId: 'parent-id', token: 'parent-token', key, history: {},
+      pending: { kind: 'user', phase: 'running', message: {} },
+      native: { project, providers: ['codex', 'claude'], defaultProvider: 'codex', allowEdits: true, directory: path.dirname(parentFile), encryptionSalt: 'salt',
+        current: { model_provider: 'codex', model: 'default', approval_mode: 'auto-edit', sandbox_mode: 'workspace-write', project_path: project } }, ...overrides } };
+  }
+  const serverOk = (name = 'Helper') => jest.fn(async () => ({ ok: true, status: 201, json: async () => ({ agentId: 'child-id', agentName: name, token: 'child-token' }) }));
+
+  test('creates, saves and starts a child with the parent key and ceiling, using only the agent token', async () => {
+    const { root, state } = parentState();
+    const fetchImpl = jest.fn(async () => ({ ok: true, status: 201, json: async () => ({ agentId: 'child-id', agentName: 'Helper', token: 'child-token', config: { model_provider: 'claude', model: 'default', approval_mode: 'default', sandbox_mode: 'read-only' } }) }));
+    const startAgent = jest.fn(async () => {});
+    const result = await createChildAgent(state, { name: 'Helper', folder: 'sub' }, { fetchImpl, startAgent });
+    const [url, request] = fetchImpl.mock.calls[0];
+    expect(url).toBe('https://example.test/api/agent/runtime-spawn');
+    expect(request.headers).toMatchObject({ 'x-agent-token': 'parent-token', 'x-agent-name': 'Parent' });
+    expect(request.headers['X-API-Key']).toBeUndefined();
+    const project = fs.realpathSync(path.join(state.native.project, 'sub'));
+    expect(JSON.parse(request.body)).toEqual({ childAgentName: 'Helper', projectPath: project });
+    const childFile = agentFile(root, 'Helper');
+    expect(startAgent).toHaveBeenCalledWith(childFile);
+    const child = loadState(childFile);
+    expect(child).toMatchObject({ agentName: 'Helper', agentId: 'child-id', token: 'child-token', key, pending: null });
+    expect(child.native).toMatchObject({ project, providers: ['codex', 'claude'], allowEdits: true, encryptionSalt: 'salt', directory: path.dirname(childFile) });
+    expect(child.native.current).toEqual({ model_provider: 'claude', model: 'default', approval_mode: 'default', sandbox_mode: 'read-only', project_path: project });
+    expect(result).toEqual({ agentName: 'Helper', project, started: true });
+  });
+
+  test('refuses folders outside the project, links, bad names and names already installed, before calling the server', async () => {
+    const { root, state } = parentState();
+    const fetchImpl = serverOk();
+    const outside = path.join(temporary, 'outside'); fs.mkdirSync(outside);
+    await expect(createChildAgent(state, { name: 'Helper', folder: '..' }, { fetchImpl })).rejects.toThrow('inside this agent\'s project folder');
+    await expect(createChildAgent(state, { name: 'Helper', folder: outside }, { fetchImpl })).rejects.toThrow('inside this agent\'s project folder');
+    await expect(createChildAgent(state, { name: 'Helper', folder: 'missing' }, { fetchImpl })).rejects.toThrow('does not exist');
+    fs.symlinkSync(outside, path.join(state.native.project, 'link'), 'junction');
+    await expect(createChildAgent(state, { name: 'Helper', folder: 'link' }, { fetchImpl })).rejects.toThrow('link or shortcut');
+    await expect(createChildAgent(state, { name: '-bad' }, { fetchImpl })).rejects.toThrow('the name must be');
+    await expect(createChildAgent(state, { name: 'QA  Review' }, { fetchImpl })).rejects.toThrow('the name must be');
+    await expect(createChildAgent(state, { name: 'Helper.' }, { fetchImpl })).rejects.toThrow('the name must be');
+    await expect(createChildAgent(state, { name: 'Helper ' }, { fetchImpl })).rejects.toThrow('the name must be');
+    await expect(createChildAgent(state, { name: 'Helper', folder: 'sub', project: state.native.project }, { fetchImpl })).rejects.toThrow('the folder changed');
+    await expect(createChildAgent(state, { name: 'Parent' }, { fetchImpl })).rejects.toThrow('different from this agent');
+    saveState(agentFile(root, 'Taken'), { version: 1 });
+    await expect(createChildAgent(state, { name: 'Taken' }, { fetchImpl })).rejects.toThrow('already installed');
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
+  test('reports the server refusal and saves nothing', async () => {
+    const { root, state } = parentState();
+    const fetchImpl = jest.fn(async () => ({ ok: false, status: 400, json: async () => ({ error: { message: 'Parent agent does not have spawn permission (can_spawn = false)' } }) }));
+    await expect(createChildAgent(state, { name: 'Helper' }, { fetchImpl, startAgent: jest.fn() })).rejects.toThrow('this agent is not allowed to create agents');
+    expect(fs.existsSync(agentFile(root, 'Helper'))).toBe(false);
+  });
+
+  test('an unreadable success reply tells the owner to check the website', async () => {
+    const { root, state } = parentState();
+    const fetchImpl = jest.fn(async () => ({ ok: true, status: 201, json: async () => ({ agentName: 'Helper' }) }));
+    await expect(createChildAgent(state, { name: 'Helper' }, { fetchImpl, startAgent: jest.fn() })).rejects.toThrow('If "Helper" now shows on the website, delete it there');
+    expect(fs.existsSync(agentFile(root, 'Helper'))).toBe(false);
+  });
+
+  test('a server error after the request tells the owner to check the website', async () => {
+    const { state } = parentState();
+    const fetchImpl = jest.fn(async () => ({ ok: false, status: 504, json: async () => { throw new Error('html'); } }));
+    await expect(createChildAgent(state, { name: 'Helper' }, { fetchImpl, startAgent: jest.fn() })).rejects.toThrow('HTTP 504. If "Helper" now shows on the website');
+  });
+
+  test('a start failure keeps the created agent and says how to start it', async () => {
+    const { state } = parentState();
+    const result = await createChildAgent(state, { name: 'Helper' }, { fetchImpl: serverOk(), startAgent: async () => { throw new Error('Runner exited during startup.'); } });
+    expect(result).toMatchObject({ started: false, startError: 'Runner exited during startup.' });
+  });
+
+  test('the marker only proposes; it is acted on only in the owner\'s private chat and always removed', () => {
+    const reply = 'Sure.\n\nJETSPACE_CREATE_AGENT {"name":"Helper","folder":"sub"}';
+    const { state } = parentState();
+    const owner = applyAgentRequests(state, reply, 1000);
+    const project = fs.realpathSync(path.join(state.native.project, 'sub'));
+    expect(owner).toBe(`Sure.\n\nTo create agent "Helper" on this computer, working in ${project} with this agent's settings, reply exactly: create agent Helper\nAny other reply cancels it. The offer expires in 30 minutes.`);
+    expect(state.native.pendingCreate).toEqual({ name: 'Helper', folder: 'sub', project, at: 1000 });
+    for (const pending of [{ kind: 'direct', message: {} }, { kind: 'user', peerResult: true, message: {} }, { kind: 'user', message: { shared: true } }, null]) {
+      const other = { ...state, pending, native: { ...state.native, pendingCreate: undefined } };
+      const text = applyAgentRequests(other, reply);
+      expect(other.native.pendingCreate).toBeUndefined();
+      expect(text).not.toContain('JETSPACE_CREATE_AGENT');
+      expect(text).toContain('No agent was created');
+    }
+    const fresh = () => ({ ...state, native: { ...state.native, pendingCreate: undefined } });
+    expect(applyAgentRequests(fresh(), `${reply}\nJETSPACE_CREATE_AGENT {"name":"Other"}`)).toContain('one agent at a time');
+    expect(applyAgentRequests(fresh(), '`JETSPACE_CREATE_AGENT {name}`')).toBe('No agent was created: the request was not readable.');
+    expect(applyAgentRequests(fresh(), 'JETSPACE_CREATE_AGENT {"name":"Helper","folder":".."}')).toBe('No agent was created: the folder must be inside this agent\'s project folder.');
+    expect(applyAgentRequests(fresh(), 'No marker here.')).toBe('No marker here.');
+  });
+
+  test('only the owner\'s exact next reply creates the agent, without running the AI', async () => {
+    const { state } = parentState();
+    const create = jest.fn(async () => ({ agentName: 'Helper', project: 'C:\\proj', started: true }));
+    const runAI = jest.fn(async () => 'AI reply');
+    const decodeAs = text => () => text;
+    const propose = () => { state.native.pendingCreate = { name: 'Helper', folder: '', at: Date.now() }; };
+
+    propose();
+    expect(await privateTurn(state, decodeAs(' Create agent Helper! '), runAI, { create })).toBe('Created agent "Helper" on this computer, working in C:\\proj. It is running; open its chat on the website to give it a task.');
+    expect(create).toHaveBeenCalledWith(state, { name: 'Helper', folder: '', project: undefined }, {});
+    expect(runAI).not.toHaveBeenCalled();
+    expect(state.native.pendingCreate).toBeUndefined();
+
+    // Confirming twice, or anything else, does not create; another reply drops the offer.
+    create.mockClear();
+    expect(await privateTurn(state, decodeAs('create agent Helper'), runAI, { create })).toBe('AI reply');
+    propose();
+    expect(await privateTurn(state, decodeAs('create agent\nHelper'), runAI, { create })).toBe('AI reply');
+    propose();
+    expect(await privateTurn(state, decodeAs('yes please'), runAI, { create })).toBe('AI reply');
+    expect(state.native.pendingCreate).toBeUndefined();
+    expect(await privateTurn(state, decodeAs('create agent Helper'), runAI, { create })).toBe('AI reply');
+    // A peer message or an expired offer cannot confirm.
+    propose();
+    expect(await privateTurn({ ...state, pending: { kind: 'direct', message: {} } }, decodeAs('create agent Helper'), runAI, { create })).toBe('AI reply');
+    state.native.pendingCreate = { name: 'Helper', folder: '', at: Date.now() - 31 * 60000 };
+    expect(await privateTurn(state, decodeAs('create agent Helper'), runAI, { create })).toBe('AI reply');
+    expect(create).not.toHaveBeenCalled();
+    state.native.pendingCreate = { name: 'Helper', folder: '', at: Date.now() };
+    expect(await privateTurn(state, decodeAs('create agent Helper'), runAI, { create: async () => { throw new Error('An agent named "Helper" already exists. Choose another name.'); } }))
+      .toBe('No agent was created: An agent named "Helper" already exists. Choose another name.');
+  });
+
+  test('a Reply-wrapped confirmation counts, and the sharing runtime private hook uses the same steps', async () => {
+    const { state } = parentState();
+    const create = jest.fn(async () => ({ agentName: 'Helper', project: 'C:\\proj', started: true }));
+    state.native.pendingCreate = { name: 'Helper', folder: '', at: Date.now() };
+    const wrapped = JSON.stringify({ type: 'chatmcpspace.reply.v1', text: 'create agent Helper', reply: { messageId: 'm', text: 'To create agent' } });
+    expect(await privateTurn(state, () => wrapped, async () => 'AI reply', { create })).toContain('Created agent "Helper"');
+
+    // With sharing connected, private turns reach the SharedRunner invoke hook.
+    let options;
+    const sharing = { SharedRunner: class { constructor(_bridge, _profiles, opts) { options = opts; } upload() {} } };
+    const invoke = jest.fn(async () => 'Sure.\nJETSPACE_CREATE_AGENT {"name":"Helper"}');
+    const bridge = { decode: () => 'make me a helper agent', fetch: null };
+    sharedRuntime(state, bridge, sharing, { invoke, fetchImpl: async () => { throw new Error('offline'); } });
+    const proposal = await options.invoke({ runConfig: {} }, [], 'private', new AbortController().signal);
+    expect(proposal).toContain('reply exactly: create agent Helper');
+    expect(state.native.pendingCreate.name).toBe('Helper');
+    expect(invoke).toHaveBeenCalledTimes(1);
+    bridge.decode = () => 'create agent Helper';
+    const confirmed = await options.invoke({ runConfig: {} }, [], 'private', new AbortController().signal);
+    expect(invoke).toHaveBeenCalledTimes(1);
+    expect(confirmed).toContain('No agent was created: could not reach Jetspace');
+    expect(state.native.pendingCreate).toBeUndefined();
+  });
+
+  test('private replies through the bridge go through the proposal step', async () => {
+    const { state } = parentState();
+    const fetchImpl = jest.fn(async url => { throw new Error(`unexpected ${url}`); });
+    const invoke = async () => 'Done.\nJETSPACE_CREATE_AGENT {"name":"Helper"}';
+    const response = await makeBridge(state, null, { fetchImpl, invoke }).fetch('http://127.0.0.1:8642/v1/chat/completions', { body: JSON.stringify({ messages: [] }), signal: new AbortController().signal });
+    expect((await response.json()).choices[0].message.content).toContain('reply exactly: create agent Helper');
+    expect(state.native.pendingCreate.name).toBe('Helper');
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
 });
 
 test('provider cancellation terminates work and does not return an unconfirmed result', async () => {

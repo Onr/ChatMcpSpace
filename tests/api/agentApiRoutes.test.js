@@ -150,6 +150,58 @@ describe('Agent API routes', () => {
     }
   });
 
+  it('lets a native runtime create one child with the parent ceiling and a runtime-only token', async () => {
+    const parentId = uuidv4();
+    const ceiling = { codex: { '--sandbox': ['read-only', 'workspace-write'] }, claude: { '--permission-mode': ['default', 'acceptEdits'] }, inter_agent: { enabled: true, mode: 'listen_all' }, project_path: 'C:\\proj' };
+    const config = { model_provider: 'claude', model: 'default', approval_mode: 'auto-edit', sandbox_mode: 'workspace-write', project_path: 'C:\\proj' };
+    const scopes = ['agent.messages.write', 'agent.questions.write', 'agent.responses.read', 'agent.dm.read', 'agent.dm.write', 'agent.attachments.read', 'agent.attachments.write', 'agent.history.read', 'agent.stop.write'];
+    const scopedContext = { type: 'agent_token', agentId: parentId, agentName: 'Win Parent', scopes };
+    const f = await createAgentApiTestContext({ scopedContext });
+    try {
+      await applyLineageSchema(f.query);
+      await f.query('ALTER TABLE agents ADD COLUMN IF NOT EXISTS last_seen_at TIMESTAMP');
+      await f.query('INSERT INTO agents(agent_id,user_id,agent_name,position,can_spawn,runtime_config,allowed_permissions) VALUES($1,$2,$3,1,TRUE,$4,$5)',
+        [parentId, f.userId, 'Win Parent', JSON.stringify(config), JSON.stringify(ceiling)]);
+      const response = await request(f.app).post('/api/agent/runtime-spawn').set('x-agent-name', 'Win Parent')
+        .send({ childAgentName: 'Win Child', projectPath: 'c:\\PROJ\\sub' }).expect(201);
+      expect(response.headers['cache-control']).toBe('no-store');
+      expect(response.body).toMatchObject({ agentName: 'Win Child' });
+      expect(response.body.token).toMatch(/^agt_/);
+      const child = (await f.query('SELECT agent_id, parent_agent_id, can_spawn, initial_instructions, runtime_config, allowed_permissions FROM agents WHERE agent_name=$1', ['Win Child'])).rows[0];
+      expect(child).toMatchObject({ agent_id: response.body.agentId, parent_agent_id: parentId, can_spawn: false, initial_instructions: '' });
+      expect(child.runtime_config).toMatchObject({ model_provider: 'claude', sandbox_mode: 'workspace-write', project_path: 'c:\\PROJ\\sub' });
+      expect(child.allowed_permissions.codex).toEqual(ceiling.codex);
+      expect(child.allowed_permissions.claude).toEqual(ceiling.claude);
+      expect(Object.keys(child.allowed_permissions).sort()).toEqual(['claude', 'codex', 'inter_agent', 'project_path']);
+      const credentials = (await f.query('SELECT scopes_json FROM agent_api_credentials WHERE agent_id=$1', [child.agent_id])).rows;
+      expect(credentials).toHaveLength(1);
+      expect(credentials[0].scopes_json).toContain('agent.responses.read');
+      expect(credentials[0].scopes_json).not.toContain('agent.spawn.write');
+      expect(credentials[0].scopes_json).not.toContain('*');
+      await request(f.app).post('/api/agent/runtime-spawn').send({ childAgentName: 'Win Child' }).expect(409);
+      await request(f.app).post('/api/agent/runtime-spawn').send({ childAgentName: 'Win Out', projectPath: 'C:\\other' }).expect(400);
+      await request(f.app).post('/api/agent/runtime-spawn').send({ childAgentName: 'Win Out', projectPath: 'C:\\proj\\..\\other' }).expect(400);
+      // A narrower token cannot mint a child token with scopes it lacks.
+      scopedContext.scopes = scopes.filter(scope => scope !== 'agent.dm.write');
+      await request(f.app).post('/api/agent/runtime-spawn').send({ childAgentName: 'Win Out' }).expect(403);
+      scopedContext.scopes = scopes;
+      expect((await f.query('SELECT COUNT(*)::int AS n FROM agents WHERE agent_name=$1', ['Win Out'])).rows[0].n).toBe(0);
+      await request(f.app).post('/api/agent/runtime-spawn').send({}).expect(400);
+      await f.query('UPDATE agents SET can_spawn = FALSE WHERE agent_id = $1', [parentId]);
+      const refused = await request(f.app).post('/api/agent/runtime-spawn').send({ childAgentName: 'Win Other' }).expect(400);
+      expect(refused.body.error.message).toContain('can_spawn = false');
+      expect((await f.query('SELECT COUNT(*)::int AS n FROM agents WHERE agent_name=$1', ['Win Other'])).rows[0].n).toBe(0);
+    } finally { await f.pool.end(); }
+  });
+
+  it('refuses runtime-spawn with the owner API key, and maps it for scoped runtime tokens', async () => {
+    const f = await createAgentApiTestContext();
+    try { await request(f.app).post('/api/agent/runtime-spawn').send({ childAgentName: 'Nope' }).expect(403); }
+    finally { await f.pool.end(); }
+    const { requiredScopeForRequest } = jest.requireActual('../../src/middleware/authMiddleware');
+    expect(requiredScopeForRequest({ method: 'POST', path: '/runtime-spawn' })).toBe('agent.messages.write');
+  });
+
   it('does not let a scoped runtime mint another credential', async () => {
     const f = await createAgentApiTestContext({ scopedAgentId: 'scoped-fixture' });
     try { await request(f.app).post('/api/agent/runtime-enroll').send({ agentName: 'Native Fixture' }).expect(403); }

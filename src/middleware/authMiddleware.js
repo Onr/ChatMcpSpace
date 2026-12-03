@@ -50,6 +50,9 @@ const AGENT_SCOPE_RULES = [
   { method: 'POST', path: /^\/groups\/.+\/join$/, scope: 'agent.groups.write' },
   { method: 'GET', path: /^\/groups\/.+\/salt$/, scope: 'agent.groups.read' },
   { method: 'POST', path: /^\/spawn$/, scope: 'agent.spawn.write' },
+  // A local runtime creating a child on its own computer. Its tokens predate
+  // agent.spawn.write, so the route gates on the owner's can_spawn flag instead.
+  { method: 'POST', path: /^\/runtime-spawn$/, scope: 'agent.messages.write' },
   { method: 'POST', path: /^\/stop\/acknowledge$/, scope: 'agent.stop.write' },
   { method: 'POST', path: /^\/stop$/, scope: 'agent.stop.write' },
   { method: 'POST', path: /^\/self-terminate$/, scope: 'agent.stop.write' },

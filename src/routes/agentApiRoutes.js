@@ -2386,6 +2386,22 @@ router.get('/config', async (req, res) => {
 
 // Native installations use the normal private inbox without requiring the
 // shared-conversation feature. Only an owner key can enroll an owned identity.
+// Paths here come from Windows or Linux runners, so compare them with the
+// rules of the parent's platform (Windows paths are case-insensitive).
+function pathIsWithin(child, parent) {
+  const lib = /^[A-Za-z]:[\\/]|^\\\\/.test(parent) ? path.win32 : path.posix;
+  const norm = value => (lib === path.win32 ? lib.resolve(value).toLowerCase() : lib.resolve(value));
+  const relative = lib.relative(norm(parent), norm(child));
+  return relative === '' || (!relative.startsWith('..') && !lib.isAbsolute(relative));
+}
+
+// Scopes for a local runtime token (native Windows): its own chat, DMs and
+// files, nothing account-wide.
+const LOCAL_RUNTIME_SCOPES = [
+  'agent.messages.write', 'agent.questions.write', 'agent.responses.read',
+  'agent.dm.read', 'agent.dm.write', 'agent.attachments.read',
+  'agent.attachments.write', 'agent.history.read', 'agent.stop.write'
+];
 router.post('/runtime-enroll', async (req, res) => {
   if (req.authContext?.type !== 'api_key') {
     return res.status(403).json({ error: { code: 'OWNER_KEY_REQUIRED', message: 'Use the owner API key to enroll a local runtime.' } });
@@ -2396,13 +2412,62 @@ router.post('/runtime-enroll', async (req, res) => {
     if (!validation.valid) return validationError(res, validation.message);
     const agent = await findAgentByName(req.user.userId, agentName);
     if (!agent) return res.status(404).json({ error: { code: 'AGENT_NOT_FOUND', message: 'Register this agent before enrolling a runtime.' } });
-    const credential = await issueScopedCredential({ agentId: agent.agent_id, scopes: [
-      'agent.messages.write', 'agent.questions.write', 'agent.responses.read',
-      'agent.dm.read', 'agent.dm.write', 'agent.attachments.read',
-      'agent.attachments.write', 'agent.history.read', 'agent.stop.write'
-    ] });
+    const credential = await issueScopedCredential({ agentId: agent.agent_id, scopes: LOCAL_RUNTIME_SCOPES });
     res.set('Cache-Control', 'no-store').status(201).json({ agentId: agent.agent_id, token: credential.token });
   } catch (error) { return handleDatabaseError(res, error, 'enrolling local runtime'); }
+});
+
+// A native Windows runtime keeps only its own scoped token, never the owner API
+// key, so it cannot use /register + /runtime-enroll to add an agent. This route
+// lets that runtime create one child on the same computer: the owner's
+// can_spawn flag and the normal spawn limits decide, the child inherits the
+// parent's permission ceiling (never wider), and its token is returned once.
+router.post('/runtime-spawn', async (req, res) => {
+  if (req.authContext?.type !== 'agent_token' || !req.authContext.agentId) {
+    return res.status(403).json({ error: { code: 'AGENT_TOKEN_REQUIRED', message: 'Only a local agent runtime can create an agent this way.' } });
+  }
+  // The child's token must not hold anything the caller's token lacks.
+  const callerScopes = Array.isArray(req.authContext.scopes) ? req.authContext.scopes : [];
+  if (!LOCAL_RUNTIME_SCOPES.every(scope => callerScopes.includes(scope) || callerScopes.includes('*') || callerScopes.includes('agent.*'))) {
+    return res.status(403).json({ error: { code: 'FORBIDDEN_RESOURCE', message: 'Only a full local agent runtime token can create an agent this way.' } });
+  }
+  try {
+    const { childAgentName, projectPath } = req.body || {};
+    const nameValidation = validateAgentName(childAgentName);
+    if (!nameValidation.valid) return validationError(res, `Invalid childAgentName: ${nameValidation.message}`);
+    if (projectPath != null && (typeof projectPath !== 'string' || !projectPath.trim() || projectPath.length > 4096)) {
+      return validationError(res, 'projectPath must be a non-empty string of up to 4096 characters');
+    }
+    const parent = await query('SELECT agent_id, runtime_config FROM agents WHERE agent_id = $1 AND user_id = $2', [req.authContext.agentId, req.user.userId]);
+    if (parent.rows.length === 0) return res.status(404).json({ error: { code: 'PARENT_NOT_FOUND', message: 'This agent was not found.' } });
+    // The child works in the parent's project folder or a folder inside it.
+    const parentProject = parent.rows[0].runtime_config && parent.rows[0].runtime_config.project_path;
+    if (projectPath != null && !(typeof parentProject === 'string' && parentProject && pathIsWithin(projectPath.trim(), parentProject))) {
+      return validationError(res, 'projectPath must be this agent\'s project folder or a folder inside it');
+    }
+    if (await findAgentByName(req.user.userId, childAgentName.trim())) {
+      return res.status(409).json({ error: { code: 'AGENT_EXISTS', message: `An agent named "${childAgentName.trim()}" already exists. Choose another name.` } });
+    }
+    // No instructions: spawn stores them unencrypted. The owner briefs the new
+    // agent in its own (encrypted) chat.
+    const child = await spawnAgent({ userId: req.user.userId, parentAgentId: parent.rows[0].agent_id,
+      childAgentName: childAgentName.trim(), initialInstructions: '', projectPath: projectPath ? projectPath.trim() : undefined, canSpawn: false });
+    let credential;
+    try {
+      credential = await issueScopedCredential({ agentId: child.agentId, scopes: LOCAL_RUNTIME_SCOPES });
+    } catch (error) {
+      // Without a token the child could never run; do not leave it behind.
+      await query('DELETE FROM agents WHERE agent_id = $1 AND user_id = $2', [child.agentId, req.user.userId]).catch(() => {});
+      throw error;
+    }
+    return res.set('Cache-Control', 'no-store').status(201).json({
+      agentId: child.agentId, agentName: child.agentName, token: credential.token,
+      config: child.runtime && child.runtime.config, allowedPermissions: child.runtime && child.runtime.allowedPermissions
+    });
+  } catch (error) {
+    if (error instanceof SpawnError) return res.status(400).json({ error: { code: error.code, message: error.message } });
+    return handleDatabaseError(res, error, 'creating an agent from a local runtime');
+  }
 });
 
 // Only the owner's API key may replace an agent's permission ceiling. A scoped

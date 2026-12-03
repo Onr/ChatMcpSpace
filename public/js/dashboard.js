@@ -3199,6 +3199,9 @@ function renderAgentSeatsHtml(agents, totalOrbitItems, inGroupView) {
 
     const sphereSize = calculateDynamicSphereSize(totalOrbitItems);
     const sizeStyle = `width: ${sphereSize}px; height: ${sphereSize}px;`;
+    // Seats re-render on every heartbeat. Starting the working animation at
+    // the wall clock keeps it moving smoothly instead of jumping back to 0.
+    const workingClockStyle = isWorking ? ` --working-clock: -${((Date.now() / 1000) % 3600).toFixed(2)}s;` : '';
 
     // In group view, show remove button
     const removeBtn = inGroupView ? `
@@ -3209,7 +3212,7 @@ function renderAgentSeatsHtml(agents, totalOrbitItems, inGroupView) {
 
     return `
       <div
-        class="agent-seat absolute cursor-pointer transition-all duration-300 agent-seat--${statusLabel} ${needsAttention ? 'agent-seat--active' : ''} ${isSelected ? 'agent-seat--selected' : ''} ${isNewAgent ? 'agent-seat--new' : ''}"
+        class="agent-seat absolute cursor-pointer transition-all duration-300 agent-seat--${statusLabel} ${needsAttention ? 'agent-seat--active' : ''} ${isSelected ? 'agent-seat--selected' : ''} ${isNewAgent ? 'agent-seat--new' : ''} ${isWorking ? 'agent-seat--working' : ''}"
         data-agent-id="${agent.agentId}"
         data-agent-name="${escapeHtml(agent.name)}"
         data-agent-type="${agent.agentType || 'standard'}"
@@ -3227,7 +3230,7 @@ function renderAgentSeatsHtml(agents, totalOrbitItems, inGroupView) {
         data-agent-ring="${ringKey}"
         data-agent-ring-index="${ringIndex}"
         data-agent-index="${index}"
-        style="left: ${x}%; top: ${y}%; transform: translate(-50%, -50%);"
+        style="left: ${x}%; top: ${y}%; transform: translate(-50%, -50%);${workingClockStyle}"
       >
         ${removeBtn}
         <div class="agent-number-badge absolute -top-6 left-1/2 -translate-x-1/2 z-30 pointer-events-none">
@@ -3238,6 +3241,13 @@ function renderAgentSeatsHtml(agents, totalOrbitItems, inGroupView) {
           ${isNewsAgent ? `
             <div class="agent-badge-news" title="News Feed">
               <span>i</span>
+            </div>
+          ` : ''}
+          ${isWorking ? `
+            <div class="council-working-aura" aria-hidden="true">
+              <span class="council-working-aura__ring"></span>
+              <span class="council-working-aura__spark"></span>
+              <span class="council-working-aura__spark council-working-aura__spark--b"></span>
             </div>
           ` : ''}
           <div class="council-agent-sphere rounded-full relative z-10 transition-transform duration-300 group-hover:scale-110 overflow-hidden border-2 border-white/10 shadow-2xl bg-slate-900" style="${sizeStyle}">

@@ -597,19 +597,6 @@ async function readParentConfig(parentAgentId) {
     if (parentDir) break;
   }
 
-  if (!parentDir) {
-    logWarn('agent.spawn.read_parent_config', {
-      warning: 'Parent chatspace folder not found',
-      candidates,
-      roots: chatspaceRoots
-    });
-    return {};
-  }
-
-  const configPath = path.join(parentDir, 'agent_state', 'agent_config.json');
-  const permPath = path.join(parentDir, 'agent_state', 'allowed_permissions.json');
-  const envPath = path.join(parentDir, '.env');
-
   const config = {};
   const parentRow = parentResult.rows[0];
 
@@ -620,6 +607,21 @@ async function readParentConfig(parentAgentId) {
   if (parentRow.allowed_permissions && typeof parentRow.allowed_permissions === 'object') {
     config.allowedPermissions = normalizeAllowedPermissions(parentRow.allowed_permissions);
   }
+
+  if (!parentDir) {
+    // Agents on another computer (native Windows, remote Linux) have no folder
+    // here; their saved settings are the ceiling the child inherits.
+    logWarn('agent.spawn.read_parent_config', {
+      warning: 'Parent chatspace folder not found; using saved settings',
+      candidates,
+      roots: chatspaceRoots
+    });
+    return config;
+  }
+
+  const configPath = path.join(parentDir, 'agent_state', 'agent_config.json');
+  const permPath = path.join(parentDir, 'agent_state', 'allowed_permissions.json');
+  const envPath = path.join(parentDir, '.env');
 
   try {
     if (fs.existsSync(configPath)) {
