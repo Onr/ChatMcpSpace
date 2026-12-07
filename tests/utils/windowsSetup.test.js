@@ -5,7 +5,7 @@ const crypto = require('crypto');
 const express = require('express');
 const request = require('supertest');
 const { generateWindowsSetup, registerWindowsSetupRoutes } = require('../../src/utils/windowsSetup');
-const { createChildAgent, applyAgentRequests, privateTurn, sharedRuntime, networkFlags, connectionError, checkConnection, verifyPrivateDirectory, resolveProvider, diagnose, providerArgs, invokeProvider, makeBridge, initialize, repairEncryption, recoverPreLaunchFailure, setupCheck, waitForSetup, run, safeProviderEnv, agentFile, assertStorePath, concreteProvider } = require('../../scripts/windows-agent-runner');
+const { createChildAgent, applyAgentRequests, privateTurn, takeConfirmedCreate, sharedRuntime, networkFlags, connectionError, checkConnection, verifyPrivateDirectory, resolveProvider, diagnose, providerArgs, invokeProvider, makeBridge, initialize, repairEncryption, recoverPreLaunchFailure, setupCheck, waitForSetup, run, safeProviderEnv, agentFile, assertStorePath, concreteProvider } = require('../../scripts/windows-agent-runner');
 const { seal, open, loadState, saveState } = require('../../scripts/external-agent-bridge');
 let temporary;
 beforeEach(() => { temporary = fs.mkdtempSync(path.join(os.tmpdir(), 'native-windows-test-')); });
@@ -204,7 +204,7 @@ test('native provider invocation runs real tools from the selected cwd, carries 
   expect(fs.readdirSync(temporary).some(name => name.startsWith('result-'))).toBe(false);
 });
 
-test('native agents learn how to create an agent in private chats, and that shared chats cannot', async () => {
+test('native agents learn how to create an agent in private chats, and in shared chats for the owner only', async () => {
   const fixture = path.join(temporary, 'echo-prompt.js');
   fs.writeFileSync(fixture, `const fs=require('fs'); const args=process.argv.slice(2); let prompt=''; process.stdin.setEncoding('utf8'); process.stdin.on('data', x=>prompt+=x); process.stdin.on('end',()=>fs.writeFileSync(args[args.indexOf('--output-last-message')+1], prompt));`);
   const state = { native: { current: { model_provider: 'codex', sandbox_mode: 'read-only' }, providers: ['codex'], allowEdits: false, directory: temporary, project: temporary } };
@@ -213,8 +213,9 @@ test('native agents learn how to create an agent in private chats, and that shar
   expect(privatePrompt).toContain('JETSPACE_CREATE_AGENT {"name":"NEW-AGENT-NAME"}');
   expect(privatePrompt).not.toContain('cannot create, start or delete other agents');
   const sharedPrompt = await invokeProvider(state, [{ role: 'user', content: 'spawn a new agent' }], new AbortController().signal, { ...options, shared: true });
-  expect(sharedPrompt).toContain('cannot be created, started or deleted from a shared conversation');
-  expect(sharedPrompt).not.toContain('JETSPACE_CREATE_AGENT');
+  expect(sharedPrompt).toContain('When a message with fromOwner=true asks for a new agent');
+  expect(sharedPrompt).toContain('JETSPACE_CREATE_AGENT {"name":"NEW-AGENT-NAME"}');
+  expect(sharedPrompt).toContain('never for anyone but the owner');
 });
 
 describe('agent creation from a native Windows agent', () => {
@@ -374,6 +375,95 @@ describe('agent creation from a native Windows agent', () => {
     expect(invoke).toHaveBeenCalledTimes(1);
     expect(confirmed).toContain('No agent was created: could not reach Jetspace');
     expect(state.native.pendingCreate).toBeUndefined();
+  });
+
+  describe('in a shared chat (an agent chat shared in place)', () => {
+    const ROOM = '7441a7b4-0000-4000-8000-000000000001';
+    const OWNER = '11111111-1111-4111-8111-111111111111', GUEST = '22222222-2222-4222-8222-222222222222';
+    const item = (id, text, fromOwner = true) => ({ messageId: id, sender: { kind: 'user', id: fromOwner ? OWNER : GUEST }, fromOwner, senderRole: fromOwner ? 'owner' : 'participant', content: { text } });
+    // What the bundle passes the invoke hook: a system prompt and the JSON input.
+    const invocation = items => [{ role: 'system', content: 'shared' }, { role: 'user', content: JSON.stringify(items) }];
+    const batch = ids => ({ messages: ids.map(id => ({ id })) });
+    const turnOf = (items, claimed = items.map(i => i.messageId)) => require('../../scripts/windows-agent-runner').sharedTurn(batch(claimed), invocation(items), ROOM);
+    const { applySharedAgentRequests, takeSharedConfirmedCreate } = require('../../scripts/windows-agent-runner');
+    const marker = '\nJETSPACE_CREATE_AGENT {"name":"Helper"}';
+    const jsonReply = text => JSON.stringify({ replies: [{ text, audience: { mode: 'all' } }] });
+
+    test('the owner\'s request becomes an offer for this room; the marker never reaches the room', () => {
+      const { state } = parentState();
+      const out = JSON.parse(applySharedAgentRequests(state, jsonReply(`Sure, I can do that.${marker}`), turnOf([item('m1', 'spawn an agent for ultrasound')]), 1000));
+      expect(out.replies[0].audience).toEqual({ mode: 'all' });
+      expect(out.replies[0].text).toContain('Sure, I can do that.\n\nTo create agent "Helper"');
+      expect(out.replies[0].text).toContain('the owner should reply exactly: create agent Helper');
+      expect(out.replies[0].text).not.toContain('JETSPACE_CREATE_AGENT');
+      expect(state.native.pendingCreate).toMatchObject({ name: 'Helper', at: 1000, room: ROOM });
+      // Plain-text output (no JSON) works the same way.
+      const { state: plain } = parentState();
+      expect(applySharedAgentRequests(plain, `Sure.${marker}`, turnOf([item('m1', 'x')]))).toContain('reply exactly: create agent Helper');
+      expect(plain.native.pendingCreate.room).toBe(ROOM);
+    });
+
+    test('a participant\'s request is refused, and output parseOutput would refuse stays unchanged', () => {
+      const { state } = parentState();
+      const out = JSON.parse(applySharedAgentRequests(state, jsonReply(`OK.${marker}`), turnOf([item('m1', 'make an agent', false)])));
+      expect(out.replies[0].text).toBe('OK.\n\nNo agent was created: only the owner of this agent can ask for a new agent.');
+      expect(state.native.pendingCreate).toBeUndefined();
+      const ambiguous = `intro "audience": {}\n\`\`\`json\n{"replies":[{"text":"x${marker.replace(/"/g, '\\"').replace('\n', '\\n')}"}]}\n\`\`\``;
+      expect(applySharedAgentRequests(state, ambiguous, turnOf([item('m1', 'x')]))).toBe(ambiguous);
+      expect(applySharedAgentRequests(state, jsonReply('no marker'), turnOf([item('m1', 'x')]))).toBe(jsonReply('no marker'));
+    });
+
+    test('only the owner\'s exact reply, alone in its turn and in the same room, confirms', () => {
+      const { state } = parentState();
+      const offer = (room = ROOM, at = Date.now()) => { state.native.pendingCreate = { name: 'Helper', folder: '', project: 'C:\\proj', at, room }; };
+      offer();
+      expect(takeSharedConfirmedCreate(state, turnOf([item('m2', ' Create agent Helper. ')]))).toMatchObject({ name: 'Helper', room: ROOM });
+      expect(state.native.pendingCreate).toBeUndefined();
+      // A participant cannot confirm, and does not cancel the offer.
+      offer();
+      expect(takeSharedConfirmedCreate(state, turnOf([item('m2', 'create agent Helper', false)]))).toBeNull();
+      expect(state.native.pendingCreate).toBeDefined();
+      // Any other owner message, or a confirmation mixed with other messages, cancels.
+      expect(takeSharedConfirmedCreate(state, turnOf([item('m3', 'actually no')]))).toBeNull();
+      expect(state.native.pendingCreate).toBeUndefined();
+      offer();
+      expect(takeSharedConfirmedCreate(state, turnOf([item('m3', 'create agent Helper'), item('m4', 'hi', false)]))).toBeNull();
+      expect(state.native.pendingCreate).toBeUndefined();
+      // Another room, the private chat, an expired offer, or unreadable input cannot confirm.
+      offer('99999999-0000-4000-8000-000000000009');
+      expect(takeSharedConfirmedCreate(state, turnOf([item('m5', 'create agent Helper')]))).toBeNull();
+      expect(state.native.pendingCreate).toBeDefined();
+      offer();
+      expect(takeConfirmedCreate(state, () => 'create agent Helper')).toBeNull();
+      expect(state.native.pendingCreate).toBeDefined();
+      offer(ROOM, Date.now() - 31 * 60000);
+      expect(takeSharedConfirmedCreate(state, turnOf([item('m6', 'create agent Helper')]))).toBeNull();
+      offer();
+      const unreadable = require('../../scripts/windows-agent-runner').sharedTurn(batch(['m7']), [{ role: 'user', content: 'not json' }], ROOM);
+      expect(takeSharedConfirmedCreate(state, unreadable)).toBeNull();
+      expect(state.native.pendingCreate).toBeDefined();
+      // A claimed message missing from the input is not a complete turn.
+      expect(takeSharedConfirmedCreate(state, turnOf([item('m8', 'create agent Helper')], ['m8', 'm9']))).toBeNull();
+    });
+
+    test('the sharing runtime offers, then creates on confirmation without running the AI', async () => {
+      const { state } = parentState();
+      let options;
+      const sharing = { SharedRunner: class { constructor(bridge, _profiles, opts) { options = opts; this.state = bridge.state; } upload() {} } };
+      const invoke = jest.fn(async () => jsonReply(`On it.${marker}`));
+      const bridge = { state, decode: () => '', fetch: null };
+      sharedRuntime(state, bridge, sharing, { invoke, fetchImpl: async () => { throw new Error('offline'); } });
+      state.shared = { pending: { batch: batch(['m1']) } };
+      const first = JSON.parse(await options.invoke({ runConfig: {} }, invocation([item('m1', 'spawn an agent')]), ROOM, new AbortController().signal));
+      expect(first.replies[0].text).toContain('reply exactly: create agent Helper');
+      expect(state.native.pendingCreate.room).toBe(ROOM);
+      state.shared = { pending: { batch: batch(['m2']) } };
+      const second = JSON.parse(await options.invoke({ runConfig: {} }, invocation([item('m2', 'create agent Helper')]), ROOM, new AbortController().signal));
+      expect(invoke).toHaveBeenCalledTimes(1);
+      expect(second.replies).toEqual([expect.objectContaining({ audience: { mode: 'owner' }, replyTo: ['m2'] })]);
+      expect(second.replies[0].text).toContain('No agent was created: could not reach Jetspace');
+      expect(state.native.pendingCreate).toBeUndefined();
+    });
   });
 
   test('private replies through the bridge go through the proposal step', async () => {
@@ -865,4 +955,172 @@ test('replies to other agents may carry project images only for agents allowed t
     expect(makeBridge(native(false, { model_provider: 'codex', sandbox_mode: 'workspace-write' }), null).replyFileRoots).toEqual([]);
     expect(makeBridge(native(true, { model_provider: 'codex', sandbox_mode: 'read-only' }), null).replyFileRoots).toEqual([]);
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+describe('updating Jetspace from a native Windows agent\'s chat', () => {
+  const runner = require('../../scripts/windows-agent-runner');
+  const { applyUpdateRequests, applySharedUpdateRequests, takeConfirmedUpdate, takeSharedConfirmedUpdate, maybeStartUpdate, checkForUpdate, selfUpdate, sharedTurn } = runner;
+  const ROOM = '7441a7b4-0000-4000-8000-000000000001';
+  const ownerState = () => ({ agentName: 'Parent', baseUrl: 'https://example.test', pending: { kind: 'user', phase: 'running', message: {} }, native: {} });
+  const behind = jest.fn(async () => ['windows-agent-runner.js']);
+  const current = jest.fn(async () => []);
+  const decodeAs = text => () => text;
+  const item = (id, text, fromOwner = true) => ({ messageId: id, sender: { kind: 'user', id: fromOwner ? 'owner' : 'guest' }, fromOwner, content: { text } });
+  const turnOf = items => sharedTurn({ messages: items.map(i => ({ id: i.messageId })) }, [{ role: 'user', content: JSON.stringify(items) }], ROOM);
+
+  test('both prompts tell the AI to ask with a marker and never to update by itself', () => {
+    const source = fs.readFileSync(path.join(__dirname, '../../scripts/windows-agent-runner.js'), 'utf8');
+    expect(source).not.toContain('Automatic runner updates are unavailable');
+    expect(source.match(/exactly JETSPACE_UPDATE\. The runner checks/g)).toHaveLength(2);
+    expect(source.match(/never run jetspace update or setup yourself/g)).toHaveLength(2);
+  });
+
+  test('the owner\'s request becomes an offer only when this computer is behind; the marker is stripped', async () => {
+    const state = ownerState();
+    const out = await applyUpdateRequests(state, 'Sure.\nJETSPACE_UPDATE', { check: behind, now: 1000 });
+    expect(out).toContain('Sure.\n\nA Jetspace update is available for this computer. To install it, reply exactly: update jetspace');
+    expect(out).not.toContain('JETSPACE_UPDATE');
+    expect(state.native.pendingUpdate).toEqual({ at: 1000 });
+    const fresh = ownerState();
+    expect(await applyUpdateRequests(fresh, '`JETSPACE_UPDATE`', { check: current })).toBe('Jetspace on this computer is already up to date.');
+    expect(fresh.native.pendingUpdate).toBeUndefined();
+    expect(await applyUpdateRequests(fresh, 'JETSPACE_UPDATE', { check: async () => { throw new Error('offline.'); } })).toContain('Could not check for a Jetspace update (offline)');
+    expect(await applyUpdateRequests(fresh, 'no marker', { check: behind })).toBe('no marker');
+  });
+
+  test('peer messages and shared-flagged messages cannot ask for an update', async () => {
+    const state = { ...ownerState(), pending: { kind: 'direct', message: {} } };
+    expect(await applyUpdateRequests(state, 'JETSPACE_UPDATE', { check: behind })).toContain('not updated: only the owner');
+    expect(state.native.pendingUpdate).toBeUndefined();
+  });
+
+  test('only the owner\'s exact next reply within 30 minutes confirms; anything else cancels', () => {
+    const state = ownerState();
+    state.native.pendingUpdate = { at: Date.now() };
+    expect(takeConfirmedUpdate(state, decodeAs(' Update Jetspace! '))).toBe(true);
+    expect(state.native.pendingUpdate).toBeUndefined();
+    expect(takeConfirmedUpdate(state, decodeAs('update jetspace'))).toBe(false);
+    state.native.pendingUpdate = { at: Date.now() };
+    expect(takeConfirmedUpdate(state, decodeAs('yes'))).toBe(false);
+    expect(takeConfirmedUpdate(state, decodeAs('update jetspace'))).toBe(false);
+    state.native.pendingUpdate = { at: Date.now() - 31 * 60000 };
+    expect(takeConfirmedUpdate(state, decodeAs('update jetspace'))).toBe(false);
+    state.native.pendingUpdate = { at: Date.now() };
+    expect(takeConfirmedUpdate(state, decodeAs(JSON.stringify({ type: 'chatmcpspace.reply.v1', text: 'update jetspace' })))).toBe(true);
+    // An offer made in a shared room is not confirmed from the private chat.
+    state.native.pendingUpdate = { at: Date.now(), room: ROOM };
+    expect(takeConfirmedUpdate(state, decodeAs('update jetspace'))).toBe(false);
+    expect(state.native.pendingUpdate).toBeDefined();
+  });
+
+  test('a confirmed update replaces the AI run and closes a pending agent offer too', async () => {
+    const state = ownerState();
+    state.native.pendingUpdate = { at: Date.now() };
+    state.native.pendingCreate = { name: 'Helper', folder: '', project: 'C:\\proj', at: Date.now() };
+    const runAI = jest.fn(async () => 'AI reply');
+    expect(await runner.privateTurn(state, decodeAs('update jetspace'), runAI)).toContain('Updating Jetspace on this computer.');
+    expect(runAI).not.toHaveBeenCalled();
+    expect(state.native.pendingCreate).toBeUndefined();
+    const launch = jest.fn(async () => {});
+    const log = { log: jest.fn(), error: jest.fn() };
+    const root = path.join(temporary, 'Jetspace');
+    const file = path.join(root, 'agents', 'self', 'state.json');
+    expect(await maybeStartUpdate(state, file, { idle: true, root, launch, log })).toBe(true);
+    expect(launch).toHaveBeenCalledWith(root);
+    // Memory only and started once.
+    expect(await maybeStartUpdate(state, file, { idle: true, root, launch, log })).toBe(false);
+    expect(launch).toHaveBeenCalledTimes(1);
+    expect(JSON.stringify(state)).not.toContain('queued');
+  });
+
+  test('the update waits while this agent is busy, and gives up after 30 minutes', async () => {
+    const state = ownerState();
+    runner.queueUpdate(state, 0);
+    const launch = jest.fn(async () => {});
+    const log = { log: jest.fn(), error: jest.fn() };
+    const root = path.join(temporary, 'Jetspace');
+    const file = path.join(root, 'agents', 'self', 'state.json');
+    expect(await maybeStartUpdate(state, file, { idle: false, now: 60000, root, launch, log })).toBe(false);
+    expect(await maybeStartUpdate(state, file, { idle: false, now: 31 * 60000, root, launch, log })).toBe(true);
+    expect(launch).not.toHaveBeenCalled();
+    expect(log.error).toHaveBeenCalledWith(expect.stringContaining('Run jetspace update'));
+  });
+
+  test('the update waits up to 15 minutes for another running agent\'s task', async () => {
+    const root = path.join(temporary, 'Jetspace');
+    const self = path.join(root, 'agents', 'self', 'state.json');
+    const other = agentFile(root, 'Other');
+    fs.mkdirSync(path.dirname(other), { recursive: true });
+    saveState(other, { version: 1, baseUrl: 'https://example.test', agentName: 'Other', token: 't', key: crypto.randomBytes(32).toString('base64'), pending: { phase: 'running' }, native: {} });
+    fs.writeFileSync(`${other}.runtime`, JSON.stringify({ pid: process.pid, instance: 'x', status: 'running' }));
+    expect(runner.busyAgents(root, self)).toEqual(['Other']);
+    const state = ownerState();
+    runner.queueUpdate(state, 0);
+    const launch = jest.fn(async () => {});
+    const log = { log: jest.fn(), error: jest.fn() };
+    expect(await maybeStartUpdate(state, self, { idle: true, now: 60000, root, launch, log })).toBe(false);
+    expect(await maybeStartUpdate(state, self, { idle: true, now: 16 * 60000, root, launch, log })).toBe(true);
+    expect(launch).toHaveBeenCalledTimes(1);
+  });
+
+  test('in a shared chat only the owner gets an offer and only the owner\'s lone exact reply confirms', async () => {
+    const reply = text => JSON.stringify({ replies: [{ text, audience: { mode: 'all' } }] });
+    const state = ownerState();
+    const out = JSON.parse(await applySharedUpdateRequests(state, reply('OK.\nJETSPACE_UPDATE'), turnOf([item('m1', 'update yourself')]), { check: behind, now: 5 }));
+    expect(out.replies[0].text).toContain('OK.\n\nA Jetspace update is available for this computer. To install it, the owner should reply exactly: update jetspace');
+    expect(state.native.pendingUpdate).toEqual({ at: 5, room: ROOM });
+    const guest = ownerState();
+    const refused = JSON.parse(await applySharedUpdateRequests(guest, reply('OK.\nJETSPACE_UPDATE'), turnOf([item('m1', 'update yourself', false)]), { check: behind }));
+    expect(refused.replies[0].text).toBe('OK.\n\nJetspace was not updated: only the owner of this agent can ask for an update.');
+    expect(guest.native.pendingUpdate).toBeUndefined();
+    state.native.pendingUpdate = { at: Date.now(), room: ROOM };
+    expect(takeSharedConfirmedUpdate(state, turnOf([item('m2', 'update jetspace', false)]))).toBe(false);
+    expect(state.native.pendingUpdate).toBeDefined();
+    expect(takeSharedConfirmedUpdate(state, turnOf([item('m3', 'update jetspace'), item('m4', 'hi', false)]))).toBe(false);
+    expect(state.native.pendingUpdate).toBeUndefined();
+    state.native.pendingUpdate = { at: Date.now(), room: ROOM };
+    expect(takeSharedConfirmedUpdate(state, turnOf([item('m5', 'Update Jetspace.')]))).toBe(true);
+  });
+
+  test('the check compares installed files with the server checksums', async () => {
+    const root = path.join(temporary, 'install');
+    fs.mkdirSync(root);
+    fs.writeFileSync(path.join(root, 'a.js'), 'same');
+    fs.writeFileSync(path.join(root, 'b.js'), 'old');
+    const hash = text => crypto.createHash('sha256').update(text).digest('hex');
+    const fetchImpl = jest.fn(async () => ({ ok: true, json: async () => ({ files: { 'a.js': hash('same'), 'b.js': hash('new'), 'c.js': hash('x'), '../evil': hash('x') } }) }));
+    expect(await checkForUpdate({ baseUrl: 'https://example.test' }, { fetchImpl, root })).toEqual(['b.js', 'c.js']);
+    expect(fetchImpl.mock.calls[0][0]).toBe('https://example.test/setup/windows/manifest.json');
+  });
+
+  test('the background update runs jetspace update -Yes once, without PowerShell 7 module paths', () => {
+    const root = path.join(temporary, 'Jetspace');
+    fs.mkdirSync(root);
+    const run = jest.fn(() => ({ status: 0 }));
+    jest.spyOn(console, 'log').mockImplementation(() => {});
+    selfUpdate(root, { run, env: { SystemRoot: 'C:\\Windows', PSModulePath: 'C:\\pwsh', Path: 'x' } });
+    const [exe, args, options] = run.mock.calls[0];
+    expect(exe).toBe('C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe');
+    expect(args).toEqual(['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', path.join(root, 'windows-cli.ps1'), 'update', '-Yes']);
+    expect(options.env.PSModulePath).toBeUndefined();
+    expect(fs.existsSync(path.join(root, 'update.running'))).toBe(false);
+    // A second updater exits while the first is running.
+    fs.writeFileSync(path.join(root, 'update.running'), String(process.pid));
+    selfUpdate(root, { run });
+    expect(run).toHaveBeenCalledTimes(1);
+    expect(() => selfUpdate(path.join(temporary, 'Jetspace2'), { run })).toThrow();
+    fs.unlinkSync(path.join(root, 'update.running'));
+    expect(() => selfUpdate(root, { run: () => ({ status: 1 }) })).toThrow('The update did not finish');
+    // Setup treats any *.lock file with a live process as a running agent.
+    expect(fs.readFileSync(path.join(__dirname, '../../scripts/setup-windows.ps1'), 'utf8')).toContain("$_.Name -like '*.lock'");
+    expect(fs.readFileSync(path.join(__dirname, '../../scripts/windows-agent-runner.js'), 'utf8')).not.toMatch(/'update\.lock'/);
+    console.log.mockRestore();
+  });
+
+  test('the CLI update installs without asking only with -Yes, and restarts agents if setup fails', () => {
+    const cli = fs.readFileSync(path.join(__dirname, '../../scripts/windows-cli.ps1'), 'utf8');
+    expect(cli).toContain("if (-not $Yes -and (Read-Host 'Install the update now? [y/N]')");
+    expect(cli).toMatch(/\} catch \{\s+\$Now = @\(& \$Node\.Source \$Runner list/);
+    expect(cli).toContain('try { $OutputEncoding = [Console]::OutputEncoding');
+  });
 });

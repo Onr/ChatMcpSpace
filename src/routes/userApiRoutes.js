@@ -93,6 +93,8 @@ const OPENCLAW_FEATURE_FLAG = process.env.FEATURE_OPENCLAW_EXTERNAL_BOTS !== 'fa
 const VALID_INTER_AGENT_MODES = new Set(['disabled', 'listen_all', 'groups']);
 const VALID_EXTERNAL_AGENT_PROVIDERS = new Set(['openclaw', 'hermes', 'custom']);
 const AGENT_WORKING_HEARTBEAT_MAX_AGE_MS = 30_000;
+// Idle runners heartbeat at least every poll; ten minutes covers slow polls.
+const AGENT_INTERRUPT_SUPPORT_MAX_AGE_MS = 10 * 60_000;
 const USER_MESSAGE_DELIVERY_TIMEOUT_MS = 2 * 60 * 1000;
 const EXTERNAL_AGENT_PAIRING_TTL_MS = 10 * 60 * 1000;
 
@@ -809,6 +811,7 @@ router.get('/agents', async (req, res) => {
           agents.last_seen_at,
           agents.is_working,
           agents.last_working_heartbeat_at,
+          agents.interrupt_supported_at,
           agents.reported_cli_version,
           agents.reported_cli_version_at,
           MAX(m.created_at) as last_message_time,
@@ -838,6 +841,7 @@ router.get('/agents', async (req, res) => {
           agents.last_seen_at,
           agents.is_working,
           agents.last_working_heartbeat_at,
+          agents.interrupt_supported_at,
           agents.reported_cli_version,
           agents.reported_cli_version_at,
           last_message.last_message_id,
@@ -864,6 +868,7 @@ router.get('/agents', async (req, res) => {
           agents.last_seen_at,
           agents.is_working,
           agents.last_working_heartbeat_at,
+          agents.interrupt_supported_at,
           agents.reported_cli_version,
           agents.reported_cli_version_at,
           MAX(m.created_at) as last_message_time,
@@ -890,6 +895,7 @@ router.get('/agents', async (req, res) => {
           agents.last_seen_at,
           agents.is_working,
           agents.last_working_heartbeat_at,
+          agents.interrupt_supported_at,
           agents.reported_cli_version,
           agents.reported_cli_version_at,
           last_message.last_message_id,
@@ -983,6 +989,9 @@ router.get('/agents', async (req, res) => {
         externalProvider: row.external_provider || (mcpAgentIds.has(row.agent_id) ? 'mcp' : null),
         position: row.position,
         isWorking,
+        // A runner that can stop one turn reports it on every heartbeat.
+        supportsInterrupt: Boolean(row.interrupt_supported_at)
+          && Date.now() - new Date(row.interrupt_supported_at).getTime() <= AGENT_INTERRUPT_SUPPORT_MAX_AGE_MS,
         lastWorkingHeartbeatTime: lastWorkingHeartbeatTime ? lastWorkingHeartbeatTime.toISOString() : null,
         lastSeenAt: row.last_seen_at ? row.last_seen_at.toISOString() : null,
         lastMessageId: lastMessageId || null,
@@ -3239,6 +3248,51 @@ router.get('/agents/:agentId/lineage', async (req, res) => {
     });
   } catch (error) {
     return handleDatabaseError(res, error, 'fetching agent lineage');
+  }
+});
+
+/**
+ * POST /api/user/agents/:agentId/interrupt
+ * Interrupt and send: stop the turn the agent is working on so the next queued
+ * message runs. Body: { messageId } - the unread private user message whose
+ * turn is in progress. The runner aborts only that turn, replies that it
+ * stopped, and acknowledges the message, which clears the request.
+ */
+router.post('/agents/:agentId/interrupt', async (req, res) => {
+  try {
+    const userId = req.user.userId;
+    const { agentId } = req.params;
+    const messageId = req.body?.messageId;
+    if (!isValidUUID(agentId)) return validationError(res, 'Invalid agent ID format');
+    if (!isValidUUID(messageId)) return validationError(res, 'messageId must be the UUID of the message in progress');
+
+    const agentResult = await query(
+      'SELECT agent_id, interrupt_supported_at FROM agents WHERE agent_id = $1 AND user_id = $2',
+      [agentId, userId]
+    );
+    if (agentResult.rows.length === 0) {
+      logUnauthorizedAccess(req, 'agent', agentId, 'User does not own this agent');
+      return forbiddenError(res, 'Agent not found or you do not have access to it');
+    }
+    const supportedAt = agentResult.rows[0].interrupt_supported_at;
+    if (!supportedAt || Date.now() - new Date(supportedAt).getTime() > AGENT_INTERRUPT_SUPPORT_MAX_AGE_MS) {
+      return res.status(409).json({ error: { code: 'INTERRUPT_UNSUPPORTED', message: 'This agent cannot stop a turn yet. Update it, or wait for the current turn to finish.' } });
+    }
+    // Only an unread message the agent can see can be the turn in progress.
+    const message = await query(
+      'SELECT read_at, hidden_from_agent FROM user_messages WHERE user_message_id = $1 AND agent_id = $2',
+      [messageId, agentId]
+    );
+    const target = message.rows[0];
+    if (!target || target.read_at || target.hidden_from_agent === true) {
+      return res.status(409).json({ error: { code: 'TURN_ALREADY_FINISHED', message: 'That turn has already finished.' } });
+    }
+    const requestedAt = new Date();
+    await query('UPDATE agents SET interrupt_message_id = $2, interrupt_requested_at = $3 WHERE agent_id = $1',
+      [agentId, messageId, requestedAt]);
+    return res.status(200).json({ status: 'requested', agentId, messageId, requestedAt: requestedAt.toISOString() });
+  } catch (error) {
+    return handleDatabaseError(res, error, 'interrupting agent turn');
   }
 });
 

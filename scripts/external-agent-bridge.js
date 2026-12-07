@@ -17,6 +17,8 @@ const runtimeDevice = (() => {
 })();
 
 const REPLY_TYPE = 'chatmcpspace.bridge_reply.v1';
+const INTERRUPTED_BY_OWNER_REPLY = 'Stopped at your request before I finished, so this turn has no result. ' +
+  'Anything I had already changed stays as it is. I\'ll go on with your next message.';
 const MAX_ATTACHMENT_BYTES = 20 * 1_000_000;
 const INACTIVITY_SHUTDOWN_MS = 30 * 24 * 60 * 60 * 1000;
 const MIME_TYPES = { '.txt': 'text/plain', '.md': 'text/markdown', '.json': 'application/json', '.pdf': 'application/pdf',
@@ -735,7 +737,9 @@ class Bridge {
   }
 
   async heartbeat(isWorking = this.busy) {
-    const result = await this.api('/heartbeat', { agentName: this.state.agentName, isWorking, device: runtimeDevice });
+    const result = await this.api('/heartbeat', { agentName: this.state.agentName, isWorking, device: runtimeDevice,
+      capabilities: { interrupt: true }, ...(this.interruptHandled ? { interruptHandled: this.interruptHandled } : {}) });
+    this.handleInterrupt(result.interrupt);
     if (result.stopRequested) {
       this.stopped = true;
       this.controller?.abort();
@@ -743,6 +747,26 @@ class Bridge {
       // its tool processes stopped. Leave the server stop latch in place.
       throw new Error('Stop requested. Bridge dispatch is paused; confirm external runtime state before acknowledging its stop.');
     }
+  }
+
+  // Interrupt and send: the owner asked to stop the turn working on one inbox
+  // message. Only that private turn is aborted, never the agent; the run then
+  // ends with a short reply instead of an uncertain outcome. A request for any
+  // other turn is reported back as handled so it cannot stop a later one.
+  handleInterrupt(interrupt) {
+    const target = interrupt && typeof interrupt.messageId === 'string' ? interrupt.messageId : null;
+    if (!target) { this.interruptHandled = null; return; }
+    const p = this.state.pending;
+    if (this.busy && this.controller && p && p.id === target && p.phase === 'running' && p.kind === 'user') {
+      if (!p.userInterrupted) {
+        p.userInterrupted = true;
+        this.persist();
+        this.controller.abort(Object.assign(new Error('Stopped at the owner\'s request.'), { name: 'OwnerInterrupt' }));
+      }
+      return;
+    }
+    if (p && p.id === target && p.userInterrupted) return;
+    this.interruptHandled = target;
   }
 
   // Decrypt with the message key, then with any locally configured candidate.
@@ -951,6 +975,12 @@ class Bridge {
             await this.attachReplyImages(p);
             this.prepareReply(p);
           } catch (error) {
+            if (p.userInterrupted) {
+              // Stopped on purpose: answer, acknowledge and take the next message.
+              p.output = INTERRUPTED_BY_OWNER_REPLY;
+              this.prepareReply(p);
+              console.log('Turn stopped at the owner\'s request; taking the next message.');
+            } else {
             p.phase = 'uncertain';
             p.providerFailure = error.providerFailure || providerFailure(error);
             if (error.code === 'PROVIDER_TIMEOUT' || error.name === 'TimeoutError') p.failureReason = 'timeout';
@@ -961,6 +991,7 @@ class Bridge {
             // is retried if delivery failed. Never replay provider tools here.
             await this.notifyProviderFailure(p).catch(() => {});
             throw new Error('External run did not return a confirmed result. Inspect the runtime before retry or skip; work may already have happened.');
+            }
           } finally {
             this.busy = false;
             this.controller = null;

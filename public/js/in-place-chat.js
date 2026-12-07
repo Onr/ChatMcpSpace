@@ -826,7 +826,14 @@
         const value = await C.decrypt(key, message.payload, `${context.conversationId}:${message.key_version}`);
         if (epoch !== contextEpoch || activeContext?.conversationId !== context.conversationId) return [];
         const options = fromAgent && message.kind === 'question' && Array.isArray(value?.options)
-          ? value.options.map(option => ({ optionId: option.optionId || option.id, text: option.text, benefits: option.benefits, downsides: option.downsides, isDefault: Boolean(option.default ?? option.isDefault) }))
+          // Shared runners store plain-string choices; imported questions use
+          // objects. A string choice gets an id from its position so an answer
+          // still marks it selected after a reload.
+          ? value.options.map((option, index) => typeof option === 'string'
+            ? { optionId: `choice-${index}`, text: option, isDefault: false }
+            : option && typeof option.text === 'string'
+              ? { optionId: option.optionId || option.id, text: option.text, benefits: option.benefits, downsides: option.downsides, isDefault: Boolean(option.default ?? option.isDefault) }
+              : null).filter(option => option && option.text.trim())
           : undefined;
         const selectedOption = options?.find(option => option.optionId && option.optionId === value?.response?.optionId)?.text || null;
         const attachments = Array.isArray(value?.files) ? value.files.map(file => ({

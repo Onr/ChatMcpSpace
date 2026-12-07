@@ -1592,6 +1592,46 @@ test('a trusted interrupted private turn sends a normal reply and releases its s
   expect(invoke).not.toHaveBeenCalled();
 });
 
+test('an owner interrupt stops the private provider turn, replies, acknowledges and releases the slot', async () => {
+  const target = crypto.randomUUID();
+  runner.bridge.runtimeKey = 'managed-runtime';
+  runner.register = jest.fn();
+  runner.sharedTurn = jest.fn().mockResolvedValue(false);
+  runner.bridge.poll = jest.fn(async () => {
+    runner.state.pending = { phase: 'queued', kind: 'user', channel: 'user', id: target,
+      message: { responseType: 'text', encrypted: true, content: require('../../scripts/external-agent-bridge').seal('Long task', runner.state.key) } };
+    return true;
+  });
+  let started;
+  const invoked = new Promise(resolve => { started = resolve; });
+  invoke = jest.fn((_profile, _messages, conversation, signal) => new Promise((_resolve, reject) => {
+    expect(conversation).toBe('private');
+    signal.addEventListener('abort', () => reject(new Error('Provider execution did not complete successfully')), { once: true });
+    started();
+  }));
+  let interruptOn = false;
+  const routes = [];
+  runner.bridge.api = jest.fn(async (route, body) => {
+    routes.push(route);
+    if (route === '/heartbeat') return { interrupt: interruptOn ? { messageId: target } : null };
+    return {};
+  });
+  runner.api = jest.fn(async route => route === '/acquire' ? { config: {} } : { ok: true });
+  const ticking = runner.tick();
+  await invoked;
+  interruptOn = true;
+  await runner.bridge.heartbeat(true);
+  await ticking;
+  const reply = runner.bridge.api.mock.calls.find(([route]) => route === '/messages')[1];
+  expect(open(reply.content, runner.state.key)).toContain('Stopped at your request');
+  expect(routes).toContain('/responses/ack');
+  expect(runner.api).toHaveBeenCalledWith('/release', expect.objectContaining({ executionId: expect.any(String) }));
+  expect(runner.state.pending).toBeNull();
+  expect(runner.state.shared.privateExecution).toBeNull();
+  expect(runner.state.shared.lastTurnKind).toBe('private');
+  expect(runner.bridge.stopped).toBeFalsy();
+});
+
 test('a quota subprocess failure discovers future model IDs and keeps raw diagnostics private', async () => {
   const discovery = require('../../scripts/discover-provider-models').discover;
   discovery.mockResolvedValue([{ value: 'future-generation-high' }, { value: 'future-generation-low' }, { value: 'bad\nSECRET' }]);

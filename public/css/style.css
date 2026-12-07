@@ -650,6 +650,55 @@ body::before {
   color: #94a3b8;
 }
 
+/* Sent while the agent was working: it waits and runs after the current turn.
+   Runners take the oldest unread message first and mark it read only after
+   replying, so the first unread one is in progress and every later one waits. */
+body:not(.dashboard-shared-chat) #conversationArea[data-agent-working="true"] > [data-message-type="user_message"]:not([data-read="true"]) ~ [data-message-type="user_message"]:not([data-read="true"]) .message-read-indicator--delivered::after {
+  content: 'Queued';
+  display: inline-block;
+  margin-left: 0.35rem;
+  padding: 0 0.4rem;
+  border: 1px solid rgba(245, 158, 11, 0.4);
+  border-radius: 9999px;
+  background: rgba(245, 158, 11, 0.14);
+  color: #fbbf24;
+  font-size: 0.625rem;
+  font-weight: 600;
+  line-height: 1.1rem;
+  letter-spacing: 0.02em;
+  vertical-align: middle;
+  animation: queued-chip-pulse 2.4s ease-in-out infinite;
+}
+
+/* The owner chose Interrupt and send: the runner stops this turn at its next
+   heartbeat and replies that it stopped. */
+body:not(.dashboard-shared-chat) #conversationArea > [data-message-type="user_message"][data-interrupting="true"]:not([data-read="true"]) .message-read-indicator--delivered::after {
+  content: 'Stopping…';
+  display: inline-block;
+  margin-left: 0.35rem;
+  padding: 0 0.4rem;
+  border: 1px solid rgba(248, 113, 113, 0.45);
+  border-radius: 9999px;
+  background: rgba(248, 113, 113, 0.14);
+  color: #fca5a5;
+  font-size: 0.625rem;
+  font-weight: 600;
+  line-height: 1.1rem;
+  letter-spacing: 0.02em;
+  vertical-align: middle;
+  animation: queued-chip-pulse 1.2s ease-in-out infinite;
+}
+
+@keyframes queued-chip-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.55; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  #conversationArea[data-agent-working="true"] .message-read-indicator--delivered::after { animation: none; }
+  #conversationArea [data-interrupting="true"] .message-read-indicator--delivered::after { animation: none; }
+}
+
 .message-read-indicator--failed {
   color: #fca5a5;
 }
@@ -6584,6 +6633,105 @@ button:focus-visible {
   color: #475569;
   text-align: right;
   margin-top: 0.375rem;
+}
+
+/* Feedback image: a visible button, a thumbnail preview, and a drop highlight. */
+.feedback-image-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin-top: 0.5rem;
+}
+
+.feedback-image-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.375rem;
+  min-height: 2rem;
+  padding: 0.3rem 0.65rem;
+  border: 1px solid rgba(16, 185, 129, 0.35);
+  border-radius: 0.5rem;
+  background: rgba(16, 185, 129, 0.1);
+  color: #6ee7b7;
+  font-size: 0.75rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.2s ease, border-color 0.2s ease;
+}
+
+.feedback-image-btn:hover {
+  background: rgba(16, 185, 129, 0.2);
+  border-color: rgba(16, 185, 129, 0.6);
+}
+
+.feedback-image-btn:focus-within {
+  outline: 2px solid rgba(16, 185, 129, 0.6);
+  outline-offset: 2px;
+}
+
+.feedback-image-btn svg {
+  width: 1rem;
+  height: 1rem;
+}
+
+.feedback-image-tip {
+  font-size: 0.6875rem;
+  color: #64748b;
+}
+
+.feedback-image-preview {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  margin-top: 0.5rem;
+  padding: 0.375rem;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  border-radius: 0.5rem;
+  background: rgba(255, 255, 255, 0.04);
+}
+
+.feedback-image-preview.hidden {
+  display: none;
+}
+
+.feedback-image-preview img {
+  width: 3rem;
+  height: 3rem;
+  flex: none;
+  object-fit: cover;
+  border-radius: 0.375rem;
+  background: rgba(0, 0, 0, 0.3);
+}
+
+.feedback-image-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 0.75rem;
+  color: #cbd5e1;
+}
+
+.feedback-image-clear {
+  width: 1.75rem;
+  height: 1.75rem;
+  flex: none;
+  border-radius: 0.375rem;
+  color: #94a3b8;
+  font-size: 1.125rem;
+  line-height: 1;
+}
+
+.feedback-image-clear:hover {
+  background: rgba(255, 255, 255, 0.08);
+  color: #f8fafc;
+}
+
+.feedback-panel.is-dragover {
+  border-color: rgba(16, 185, 129, 0.7);
+  box-shadow: 0 0 0 3px rgba(16, 185, 129, 0.25), 0 25px 50px -12px rgba(0, 0, 0, 0.5);
 }
 
 .feedback-panel-footer {

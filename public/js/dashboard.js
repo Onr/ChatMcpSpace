@@ -4312,6 +4312,14 @@ function syncSelectedChatHeader(agents) {
     setWorkingDotHint(workingDot, isWorking ? agent.lastWorkingHeartbeatTime : null);
   }
 
+  // Unread messages sent while the agent works wait for the next turn; the
+  // stylesheet labels them "Queued". Shared chats have their own receipts.
+  const queueArea = typeof document !== 'undefined' ? document.getElementById('conversationArea') : null;
+  if (queueArea) {
+    const shared = typeof selectedChatContext !== 'undefined' && selectedChatContext?.mode === 'shared';
+    queueArea.dataset.agentWorking = isWorking && !shared ? 'true' : 'false';
+  }
+
   if (statusPill) {
     const metadata = {
       priority: agent.highestPriority,
@@ -6101,18 +6109,85 @@ function openScheduleMessageActions() {
   document.getElementById('scheduleMessageActionsDialog')?.remove();
   const hasMessage = Boolean(userMessageInput?.value.trim());
   const summary = summarizeRunOverrides(getPendingRunOverrides());
+  // A message sent mid-run waits for the current turn; say so before sending.
+  const selectedAgent = typeof currentAgentList !== 'undefined' && Array.isArray(currentAgentList) && typeof selectedAgentId !== 'undefined'
+    ? currentAgentList.find((agent) => agent.agentId === selectedAgentId) : null;
+  const privateChat = typeof selectedChatContext === 'undefined' || selectedChatContext?.mode !== 'shared';
+  const agentBusy = privateChat && selectedAgent?.isWorking === true;
+  // Interrupt and send needs a runner that can stop one turn (it reports this).
+  const queue = agentBusy && typeof getChatQueueState === 'function' ? getChatQueueState() : { inProgressId: null, waiting: 0 };
+  const canInterrupt = agentBusy && selectedAgent?.supportsInterrupt === true && Boolean(queue.inProgressId);
+  const waitingNote = queue.waiting ? ` ${queue.waiting} earlier message${queue.waiting === 1 ? ' is' : 's are'} already waiting and run${queue.waiting === 1 ? 's' : ''} first.` : '';
+  const busyNote = canInterrupt
+    ? `The agent is working now. <strong>Add to queue</strong> runs your message when the current turn ends. <strong>Interrupt and send</strong> stops the current turn now; anything it already changed stays.${waitingNote}`
+    : `The agent is working now. Your message waits in the queue and runs when the current turn ends.${waitingNote}`;
   const dialog = document.createElement('div');
   dialog.id = 'scheduleMessageActionsDialog';
   dialog.className = 'fixed inset-0 z-[300] flex items-end justify-center bg-slate-950/75 backdrop-blur-sm sm:items-center sm:p-4';
-  dialog.innerHTML = `<div class="w-full max-w-sm rounded-t-2xl border border-emerald-400/30 bg-slate-900 p-5 shadow-2xl sm:rounded-2xl" role="dialog" aria-modal="true" aria-labelledby="scheduleMessageActionsTitle"><h2 id="scheduleMessageActionsTitle" class="text-base font-semibold text-slate-100">Send options</h2><p class="mt-1 text-sm text-slate-400">Choose run settings, send now, or schedule this message.</p><button type="button" data-run-settings class="mt-4 w-full min-h-11 rounded-lg border border-slate-600 bg-slate-800 px-3 py-2 text-left text-sm text-slate-100 hover:bg-slate-700"><span class="block text-xs uppercase tracking-wide text-slate-400">Run settings</span><span class="block truncate">${escapeScheduledMessageHtml(summary)}</span></button><div class="mt-3 grid gap-3"><button type="button" data-send-now class="min-h-11 rounded-lg bg-emerald-400 px-3 py-2 text-sm font-semibold text-slate-950 hover:bg-emerald-300 disabled:cursor-not-allowed disabled:opacity-50" ${hasMessage ? '' : 'disabled'}>Send now</button><button type="button" data-schedule-new class="min-h-11 rounded-lg bg-emerald-400/20 px-3 py-2 text-sm font-semibold text-emerald-200 hover:bg-emerald-400/30 disabled:cursor-not-allowed disabled:opacity-50" ${hasMessage ? '' : 'disabled'}>Choose send time</button><button type="button" data-schedule-manage class="min-h-11 rounded-lg bg-sky-400/10 px-3 py-2 text-sm font-medium text-sky-300 hover:bg-sky-400/20">View scheduled messages</button><button type="button" data-schedule-actions-close class="min-h-11 rounded-lg px-3 py-2 text-sm text-slate-300 hover:bg-slate-800">Cancel</button></div>${hasMessage ? '' : '<p class="mt-3 text-xs text-slate-400">Write a message first to send it or choose a send time.</p>'}</div>`;
+  dialog.innerHTML = `<div class="w-full max-w-sm rounded-t-2xl border border-emerald-400/30 bg-slate-900 p-5 shadow-2xl sm:rounded-2xl" role="dialog" aria-modal="true" aria-labelledby="scheduleMessageActionsTitle"><h2 id="scheduleMessageActionsTitle" class="text-base font-semibold text-slate-100">Send options</h2><p class="mt-1 text-sm text-slate-400">Choose run settings, send now, or schedule this message.</p>${agentBusy ? `<p data-agent-busy-note class="mt-3 rounded-lg border border-amber-400/30 bg-amber-400/10 px-3 py-2 text-xs text-amber-200">${busyNote}</p>` : ''}<button type="button" data-run-settings class="mt-4 w-full min-h-11 rounded-lg border border-slate-600 bg-slate-800 px-3 py-2 text-left text-sm text-slate-100 hover:bg-slate-700"><span class="block text-xs uppercase tracking-wide text-slate-400">Run settings</span><span class="block truncate">${escapeScheduledMessageHtml(summary)}</span></button><div class="mt-3 grid gap-3"><button type="button" data-send-now class="min-h-11 rounded-lg bg-emerald-400 px-3 py-2 text-sm font-semibold text-slate-950 hover:bg-emerald-300 disabled:cursor-not-allowed disabled:opacity-50" ${hasMessage ? '' : 'disabled'}>${agentBusy ? 'Add to queue' : 'Send now'}</button>${canInterrupt ? `<button type="button" data-interrupt-send class="min-h-11 rounded-lg border border-amber-400/50 bg-amber-400/10 px-3 py-2 text-sm font-semibold text-amber-200 hover:bg-amber-400/20 disabled:cursor-not-allowed disabled:opacity-50" ${hasMessage ? '' : 'disabled'}>Interrupt and send</button>` : ''}<button type="button" data-schedule-new class="min-h-11 rounded-lg bg-emerald-400/20 px-3 py-2 text-sm font-semibold text-emerald-200 hover:bg-emerald-400/30 disabled:cursor-not-allowed disabled:opacity-50" ${hasMessage ? '' : 'disabled'}>Choose send time</button><button type="button" data-schedule-manage class="min-h-11 rounded-lg bg-sky-400/10 px-3 py-2 text-sm font-medium text-sky-300 hover:bg-sky-400/20">View scheduled messages</button><button type="button" data-schedule-actions-close class="min-h-11 rounded-lg px-3 py-2 text-sm text-slate-300 hover:bg-slate-800">Cancel</button></div>${hasMessage ? '' : '<p class="mt-3 text-xs text-slate-400">Write a message first to send it or choose a send time.</p>'}</div>`;
   document.body.appendChild(dialog);
   const close = () => dialog.remove();
   dialog.querySelector('[data-schedule-actions-close]').addEventListener('click', close);
   dialog.querySelector('[data-run-settings]').addEventListener('click', () => { close(); openRunSettingsDialog(openScheduleMessageActions); });
   dialog.querySelector('[data-send-now]')?.addEventListener('click', () => { close(); sendUserMessage(); });
+  dialog.querySelector('[data-interrupt-send]')?.addEventListener('click', () => { close(); interruptAndSend(queue.inProgressId); });
   dialog.querySelector('[data-schedule-new]')?.addEventListener('click', () => { close(); openScheduleMessageDialog(); });
   dialog.querySelector('[data-schedule-manage]').addEventListener('click', () => { close(); openScheduledMessagesDialog(); });
   dialog.addEventListener('click', (event) => { if (event.target === dialog) close(); });
+}
+
+// Runners take the oldest unread private message and mark it read only after
+// replying, so the first unread one is the turn in progress and every later
+// unread one is queued (the stylesheet labels those "Queued").
+function getChatQueueState() {
+  const area = typeof document !== 'undefined' ? document.getElementById('conversationArea') : null;
+  const unread = area
+    ? Array.from(area.children).filter((el) => el.dataset?.messageType === 'user_message' && el.dataset.read !== 'true' && el.dataset.messageId)
+    : [];
+  return { inProgressId: unread[0]?.dataset.messageId || null, waiting: Math.max(0, unread.length - 1) };
+}
+
+// Message ids whose turn the owner asked to stop; re-renders keep the label.
+const interruptRequestedMessageIds = new Map();
+
+function markInterruptRequested(messageId) {
+  interruptRequestedMessageIds.set(messageId, Date.now() + 5 * 60_000);
+  document.querySelectorAll(`#conversationArea > [data-message-id="${CSS.escape(messageId)}"]`)
+    .forEach((el) => { el.dataset.interrupting = 'true'; });
+}
+
+// Interrupt and send: queue the new message first, then ask the runner to stop
+// the turn in progress. It stops within one heartbeat (about 10 s on Linux,
+// 30 s on Windows), replies that it stopped, and the next queued message runs.
+async function interruptAndSend(inProgressId) {
+  const agentId = selectedAgentId;
+  const sent = await sendUserMessage();
+  if (sent !== true || selectedAgentId !== agentId) return;
+  if (!inProgressId) {
+    showSuccessMessage('Sent. The agent had already finished its turn.');
+    return;
+  }
+  try {
+    const response = await csrfFetch(`/api/user/agents/${encodeURIComponent(agentId)}/interrupt`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': window.csrfToken },
+      credentials: 'same-origin',
+      body: JSON.stringify({ messageId: inProgressId })
+    });
+    if (!response.ok) {
+      const errorData = await readErrorPayload(response);
+      if (errorData?.error?.code === 'TURN_ALREADY_FINISHED') {
+        showSuccessMessage('Sent. The current turn had already finished, so nothing was stopped.');
+        return;
+      }
+      showErrorMessage(`Your message was sent and waits in the queue, but the current turn could not be stopped: ${errorData?.error?.message || `HTTP ${response.status}`}`);
+      return;
+    }
+    markInterruptRequested(inProgressId);
+    showSuccessMessage('Stopping the current turn. It can take up to 30 seconds; the agent then replies that it stopped and takes the next message.');
+  } catch (error) {
+    showErrorMessage(`Your message was sent and waits in the queue, but the current turn could not be stopped: ${error.message || 'network error'}`);
+  }
 }
 
 function openScheduleMessageDialog() {
@@ -7831,6 +7906,7 @@ async function sendUserMessage() {
     window.MessageReplies?.clear(replyContext, sentReply);
     clearAllImages();
     updateComposerState();
+    return true;
 
   } catch (error) {
     console.error('Error sending user message:', error);
@@ -8987,6 +9063,12 @@ async function selectAgent(agentId, agentName, metadata = {}) {
   // Update selected agent
   selectedAgentId = agentId;
   refreshScheduledMessagesIndicator();
+  // Never carry the previous agent's "Queued" labels into this chat.
+  const queueArea = document.getElementById('conversationArea');
+  if (queueArea) {
+    queueArea.dataset.agentWorking = selectedChatContext?.mode !== 'shared' && Array.isArray(currentAgentList)
+      && currentAgentList.find((agent) => agent.agentId === agentId)?.isWorking === true ? 'true' : 'false';
+  }
   forceScrollToBottomOnNextRender = true;
   forceScrollToBottomUntil = Date.now() + 2500;
   const cachedAgentName =
@@ -10289,6 +10371,8 @@ function createMessageElement(message) {
     div.dataset.messageType = 'user_message';
     if (message.readAt) {
       div.dataset.read = 'true';
+    } else if (typeof interruptRequestedMessageIds !== 'undefined' && interruptRequestedMessageIds.get(message.messageId) > Date.now()) {
+      div.dataset.interrupting = 'true';
     }
 
     // Determine if message has been read by agent

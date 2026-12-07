@@ -66,6 +66,64 @@ describe('External agent bridge', () => {
     expect(restarted.state.pending).toBeNull();
   });
 
+  it('stops only the turn the owner interrupted, replies that it stopped and acknowledges it', async () => {
+    const state = fixture();
+    const target = state.pending.id;
+    let bodies = [];
+    let releaseRuntime;
+    const runtime = jest.fn((_url, options) => new Promise((resolve, reject) => {
+      releaseRuntime = resolve;
+      options.signal.addEventListener('abort', () => reject(options.signal.reason), { once: true });
+    }));
+    const bridge = new Bridge(state, { fetchImpl: runtime, runtimeKey: 'local-key' });
+    let heartbeats = 0;
+    bridge.api = jest.fn(async (route, body) => {
+      if (route === '/heartbeat') {
+        bodies.push(body);
+        heartbeats += 1;
+        // First heartbeat starts the turn; the second carries the request.
+        return heartbeats === 1 ? { interrupt: null } : { interrupt: { messageId: target, requestedAt: new Date().toISOString() } };
+      }
+      return {};
+    });
+    const running = bridge.completePending();
+    await new Promise(resolve => setImmediate(resolve));
+    expect(bodies[0].capabilities).toEqual({ interrupt: true });
+    await bridge.heartbeat();
+    await running;
+    expect(bridge.stopped).toBeFalsy();
+    const sent = bridge.api.mock.calls.find(([route]) => route === '/messages');
+    expect(open(sent[1].content, state.key)).toContain('Stopped at your request');
+    expect(sent[1].priority).toBe(0);
+    expect(bridge.api.mock.calls.find(([route]) => route === '/responses/ack')[1]).toMatchObject({ messageId: target });
+    expect(state.pending).toBeNull();
+    expect(bridge.busy).toBe(false);
+    // The stopped turn stays in context for the next message.
+    expect(open(state.history.user, state.key)).toContain('Stopped at your request');
+    expect(releaseRuntime).toBeDefined();
+  });
+
+  it('never aborts a different turn and reports a stale interrupt as handled', async () => {
+    const state = fixture();
+    const runtime = jest.fn().mockResolvedValue({ ok: true, json: async () => ({ choices: [{ message: { content: 'Finished normally.' } }] }) });
+    const bridge = new Bridge(state, { fetchImpl: runtime, runtimeKey: 'local-key' });
+    const stale = crypto.randomUUID();
+    const bodies = [];
+    bridge.api = jest.fn(async (route, body) => {
+      if (route === '/heartbeat') { bodies.push(body); return { interrupt: { messageId: stale } }; }
+      return {};
+    });
+    await bridge.completePending();
+    const sent = bridge.api.mock.calls.find(([route]) => route === '/messages');
+    expect(open(sent[1].content, state.key)).toBe('Finished normally.');
+    await bridge.heartbeat(false);
+    expect(bodies.at(-1).interruptHandled).toBe(stale);
+    bridge.api = jest.fn(async (route, body) => { bodies.push(body); return { interrupt: null }; });
+    await bridge.heartbeat(false);
+    await bridge.heartbeat(false);
+    expect(bodies.at(-1).interruptHandled).toBeUndefined();
+  });
+
   it('does not replay an external run after an ambiguous timeout', async () => {
     const state = fixture();
     const runtime = jest.fn().mockRejectedValue(new Error('timeout'));

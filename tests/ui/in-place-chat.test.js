@@ -36,7 +36,8 @@ function mount({ pending = false, activateOnRoom = false, delayRoom = false, inc
     { id: 'message-agent', seq: 1, conversation_id: 'room-one', sender_agent_id: 'agent-one', kind: 'message', recipient_principals: [{ kind: 'user', id: 'owner-one' }], payload: { text: 'Welcome' }, key_version: 1, created_at: '2026-01-01T00:00:00.000Z' },
     { id: 'message-peer', seq: 2, conversation_id: 'room-one', sender_user_id: 'peer-one', display_name: 'Peer', kind: 'message', payload: { text: 'Hello from Peer' }, key_version: 1, created_at: '2026-01-01T00:01:00.000Z' }
   ];
-  if (includeQuestion) messages.splice(1, 0, { id: 'question-one', seq: 2, conversation_id: 'room-one', sender_agent_id: 'agent-one', kind: 'question', payload: { text: 'Choose a plan', options: [{ optionId: 'option-yes', text: 'Yes', default: true }, { optionId: 'option-no', text: 'No' }] }, key_version: 1, created_at: '2026-01-01T00:00:30.000Z' });
+  const questionOptions = includeQuestion === 'strings' ? ['Yes', 'No', '', 42] : [{ optionId: 'option-yes', text: 'Yes', default: true }, { optionId: 'option-no', text: 'No' }];
+  if (includeQuestion) messages.splice(1, 0, { id: 'question-one', seq: 2, conversation_id: 'room-one', sender_agent_id: 'agent-one', kind: 'question', payload: { text: 'Choose a plan', options: questionOptions }, key_version: 1, created_at: '2026-01-01T00:00:30.000Z' });
   if (longHistory) messages.splice(0, messages.length, ...Array.from({ length: 200 }, (_, index) => ({
     id: `message-${index + 201}`, seq: index + 201, conversation_id: 'room-one', sender_user_id: 'peer-one',
     display_name: 'Peer', kind: 'message', payload: { text: `History ${index + 201}` }, key_version: 1,
@@ -619,6 +620,20 @@ test('imported shared questions keep options and answer through the shared endpo
   expect(calls.some(call => call.url === '/api/user/responses')).toBe(false);
 });
 
+
+test('plain-string question choices from a shared runner show their text and stay selected after answering', async () => {
+  const { calls } = mount({ includeQuestion: 'strings' });
+  const before = await window.InPlaceChat.loadTimeline();
+  const question = before.find(message => message.messageId === 'question-one');
+  expect(question.options).toEqual([
+    { optionId: 'choice-0', text: 'Yes', isDefault: false },
+    { optionId: 'choice-1', text: 'No', isDefault: false }
+  ]);
+  const after = await window.InPlaceChat.answerQuestion('question-one', question.options[1]);
+  const answer = calls.find(call => call.url.endsWith('/questions/question-one/answer'));
+  expect(JSON.parse(answer.options.body).payload).toMatchObject({ text: 'No', optionId: 'choice-1' });
+  expect(after.find(message => message.messageId === 'question-one').selectedOption).toBe('No');
+});
 
 test('a top scroll caused by initial chat rendering does not preload the private backlog', async () => {
   mount({ longHistory: true, scrollArea: true });

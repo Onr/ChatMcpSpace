@@ -157,7 +157,7 @@ function Invoke-WindowsRunner {
 # The jetspace command may not exist yet, so messages show the full command.
 $FullCli = "powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$(Join-Path $Root 'windows-cli.ps1')`""
 # Node prints UTF-8; Windows PowerShell 5.1 would otherwise garble non-ASCII agent names.
-[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+try { [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false) } catch { } # No console during a background update.
 $ExistingAgents = @()
 $RunningAgents = @()
 if (Test-Path -LiteralPath $Runner -PathType Leaf) {

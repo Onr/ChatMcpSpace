@@ -670,6 +670,11 @@ function acknowledgeInboxMessage(direct) {
       if (!result.rows.length) {
         return res.status(404).json({ error: { code: 'MESSAGE_NOT_FOUND', message: 'Message not found in this agent inbox' } });
       }
+      // That turn is over, so an interrupt aimed at it must not stop the next one.
+      if (!direct && agent.interrupt_message_id === messageId) {
+        await query('UPDATE agents SET interrupt_message_id = NULL, interrupt_requested_at = NULL WHERE agent_id = $1 AND interrupt_message_id = $2',
+          [agent.agent_id, messageId]);
+      }
       return res.json({ acknowledged: true, messageId });
     } catch (error) {
       return handleDatabaseError(res, error, 'acknowledging inbox message');
@@ -1789,6 +1794,12 @@ router.get('/responses', agentPollingRateLimiter, async (req, res) => {
  * - heartbeatAt: string (ISO timestamp)
  * - stopRequested: boolean
  * - stopRequestedAt: string|null
+ * - interrupt: { messageId, requestedAt }|null - the owner asked to stop the
+ *   turn working on this inbox message; runners that send
+ *   capabilities.interrupt=true abort only that turn and reply that it stopped
+ *
+ * Optional request fields: capabilities.interrupt (boolean), interruptHandled
+ * (the messageId of an interrupt the runner will not act on).
  */
 router.post('/heartbeat', agentPollingRateLimiter, async (req, res) => {
   try {
@@ -1823,6 +1834,9 @@ router.post('/heartbeat', agentPollingRateLimiter, async (req, res) => {
     }
 
     const device = normalizeDevice(req.body?.device);
+    // Runners that can stop one turn say so on every heartbeat; the dashboard
+    // offers "Interrupt and send" only while that report is recent.
+    const supportsInterrupt = req.body?.capabilities?.interrupt === true;
     await query(
       `UPDATE agents
        SET
@@ -1833,10 +1847,23 @@ router.post('/heartbeat', agentPollingRateLimiter, async (req, res) => {
          last_working_heartbeat_at = CASE
            WHEN $3 = TRUE THEN $2
            ELSE last_working_heartbeat_at
-         END
+         END,
+         interrupt_supported_at = CASE WHEN $5 = TRUE THEN $2 ELSE interrupt_supported_at END
        WHERE agent_id = $1`,
-      [agent.agent_id, heartbeatTimestamp, working === true, device ? JSON.stringify(device) : null]
+      [agent.agent_id, heartbeatTimestamp, working === true, device ? JSON.stringify(device) : null, supportsInterrupt]
     );
+
+    // A runner that finished or skipped the named turn reports it here, so a
+    // request it will never act on does not linger.
+    const handledInterrupt = req.body?.interruptHandled;
+    let interrupt = agent.interrupt_message_id
+      ? { messageId: agent.interrupt_message_id, requestedAt: agent.interrupt_requested_at ? new Date(agent.interrupt_requested_at).toISOString() : null }
+      : null;
+    if (interrupt && isValidUUID(handledInterrupt) && handledInterrupt === interrupt.messageId) {
+      await query('UPDATE agents SET interrupt_message_id = NULL, interrupt_requested_at = NULL WHERE agent_id = $1 AND interrupt_message_id = $2',
+        [agent.agent_id, handledInterrupt]);
+      interrupt = null;
+    }
 
     let stopRequested = false;
     let stopRequestedAt = null;
@@ -1882,6 +1909,7 @@ router.post('/heartbeat', agentPollingRateLimiter, async (req, res) => {
       heartbeatAt: heartbeatAt.toISOString(),
       stopRequested,
       stopRequestedAt,
+      interrupt,
       poll: getPollAdvice(req, stopRequested)
     });
   } catch (error) {
@@ -1895,7 +1923,7 @@ router.post('/heartbeat', agentPollingRateLimiter, async (req, res) => {
 async function findAgentByName(userId, agentName) {
   const normalizedAgentName = agentName.trim();
   const agentResult = await query(
-    'SELECT agent_id, agent_name, agent_type, stop_requested_at FROM agents WHERE user_id = $1 AND agent_name = $2',
+    'SELECT agent_id, agent_name, agent_type, stop_requested_at, interrupt_message_id, interrupt_requested_at FROM agents WHERE user_id = $1 AND agent_name = $2',
     [userId, normalizedAgentName]
   );
 

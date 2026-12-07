@@ -19,6 +19,10 @@ function initializeFeedbackWidget() {
     const imageInput = document.getElementById('feedbackImageInput');
     const imageName = document.getElementById('feedbackImageName');
     const imageClear = document.getElementById('feedbackImageClear');
+    const imagePreview = document.getElementById('feedbackImagePreview');
+    const imageThumb = document.getElementById('feedbackImageThumb');
+    const IMAGE_TYPES = ['image/png', 'image/jpeg', 'image/webp', 'image/gif'];
+    const IMAGE_MAX_BYTES = 5_000_000;
 
     if (!triggerBtn || !panel || !textarea || !sendBtn || !loveBtn) {
         console.warn('Feedback widget elements not found');
@@ -28,12 +32,77 @@ function initializeFeedbackWidget() {
     const DRAFT_STORAGE_KEY = 'feedback_draft';
     let isSubmitting = false;
     let selectedImage = null;
+    let thumbUrl = null;
+    const imageTip = panel.querySelector ? panel.querySelector('.feedback-image-tip') : null;
+    const imageTipText = imageTip ? imageTip.textContent : '';
+
+    // Briefly replace the anonymity hint with an error, then restore it.
+    let hintTimer = null;
+    const hintEl = panel.querySelector ? panel.querySelector('.feedback-panel-hint') : null;
+    const hintText = hintEl ? hintEl.textContent : '';
+    function showHintError(text) {
+        if (!hintEl) return;
+        clearTimeout(hintTimer);
+        hintEl.textContent = text;
+        hintEl.style.color = '#f87171';
+        hintTimer = setTimeout(() => {
+            hintEl.textContent = hintText;
+            hintEl.style.color = '';
+        }, 4000);
+    }
 
     function clearImage() {
         selectedImage = null;
         if (imageInput) imageInput.value = '';
         if (imageName) imageName.textContent = '';
+        if (thumbUrl && typeof URL !== 'undefined' && URL.revokeObjectURL) URL.revokeObjectURL(thumbUrl);
+        thumbUrl = null;
+        if (imageThumb) imageThumb.removeAttribute('src');
+        imagePreview?.classList.add('hidden');
         imageClear?.classList.add('hidden');
+        updateSendButtonState();
+    }
+
+    // Shared by the file picker, paste and drop. Returns true when accepted.
+    function setImage(file) {
+        if (!file) return false;
+        if (!IMAGE_TYPES.includes(file.type) || file.size > IMAGE_MAX_BYTES) {
+            showHintError('Choose one PNG, JPEG, WebP, or GIF image up to 5MB.');
+            return false;
+        }
+        clearImage();
+        selectedImage = file;
+        if (imageName) imageName.textContent = file.name || 'Screenshot';
+        if (imageThumb && typeof URL !== 'undefined' && URL.createObjectURL) {
+            thumbUrl = URL.createObjectURL(file);
+            imageThumb.src = thumbUrl;
+        }
+        imagePreview?.classList.remove('hidden');
+        imageClear?.classList.remove('hidden');
+        updateSendButtonState();
+        return true;
+    }
+
+    // Clipboard screenshots arrive as "image.png"; give them a useful name.
+    function namedScreenshot(file) {
+        if (file.name && file.name !== 'image.png') return file;
+        try {
+            const ext = (file.type.split('/')[1] || 'png').replace('jpeg', 'jpg');
+            const stamp = new Date().toISOString().slice(0, 19).replace(/[T:]/g, '-');
+            return new File([file], `screenshot-${stamp}.${ext}`, { type: file.type });
+        } catch (_) {
+            return file;
+        }
+    }
+
+    function imageFromList(items) {
+        for (const item of Array.from(items || [])) {
+            const file = typeof item.getAsFile === 'function'
+                ? (item.kind === 'file' ? item.getAsFile() : null)
+                : item;
+            if (file && /^image\//.test(file.type || '')) return file;
+        }
+        return null;
     }
 
     // Restore draft from localStorage
@@ -71,10 +140,11 @@ function initializeFeedbackWidget() {
         }
     }
 
-    // Update send button enabled state
+    // Update send button enabled state. An image still needs a few words.
     function updateSendButtonState() {
         const hasContent = textarea.value.trim().length > 0;
         sendBtn.disabled = !hasContent || isSubmitting;
+        if (imageTip) imageTip.textContent = selectedImage && !hasContent ? 'Add a few words about the image to send it.' : imageTipText;
     }
 
     // Save draft to localStorage
@@ -150,30 +220,11 @@ function initializeFeedbackWidget() {
                 } catch {
                     console.error('Feedback submission failed with status:', response.status);
                 }
-                // Show error briefly in the hint area
-                const hint = document.querySelector('.feedback-panel-hint');
-                if (hint) {
-                    const originalText = hint.textContent;
-                    hint.textContent = errorMessage;
-                    hint.style.color = '#f87171';
-                    setTimeout(() => {
-                        hint.textContent = originalText;
-                        hint.style.color = '';
-                    }, 3000);
-                }
+                showHintError(errorMessage);
             }
         } catch (error) {
             console.error('Feedback submission error:', error);
-            const hint = document.querySelector('.feedback-panel-hint');
-            if (hint) {
-                const originalText = hint.textContent;
-                hint.textContent = 'Network error. Please check your connection and try again.';
-                hint.style.color = '#f87171';
-                setTimeout(() => {
-                    hint.textContent = originalText;
-                    hint.style.color = '';
-                }, 3000);
-            }
+            showHintError('Network error. Please check your connection and try again.');
         } finally {
             isSubmitting = false;
             updateSendButtonState();
@@ -231,17 +282,41 @@ function initializeFeedbackWidget() {
     imageInput?.addEventListener('change', () => {
         const file = imageInput.files?.[0] || null;
         if (!file) return clearImage();
-        if (!['image/png', 'image/jpeg', 'image/webp', 'image/gif'].includes(file.type) || file.size > 5_000_000) {
-            clearImage();
-            const hint = document.querySelector('.feedback-panel-hint');
-            if (hint) hint.textContent = 'Choose one PNG, JPEG, WebP, or GIF image up to 5MB.';
-            return;
-        }
-        selectedImage = file;
-        if (imageName) imageName.textContent = file.name;
-        imageClear?.classList.remove('hidden');
+        if (!setImage(file)) clearImage();
     });
     imageClear?.addEventListener('click', clearImage);
+
+    // Paste a screenshot straight into the text box. Mixed clipboards that
+    // also carry text (copied from a document) keep the normal text paste.
+    textarea.addEventListener('paste', (e) => {
+        const data = e.clipboardData;
+        if (!data) return;
+        const file = imageFromList(data.items) || imageFromList(data.files);
+        if (!file) return;
+        const types = Array.from(data.types || []);
+        if (types.includes('text/plain') && (data.getData('text/plain') || '').trim()) return;
+        e.preventDefault();
+        setImage(namedScreenshot(file));
+    });
+
+    // Drop an image anywhere on the panel.
+    const hasFiles = (e) => Array.from(e.dataTransfer?.types || []).includes('Files');
+    panel.addEventListener('dragover', (e) => {
+        if (!hasFiles(e)) return;
+        e.preventDefault();
+        panel.classList.add('is-dragover');
+    });
+    panel.addEventListener('dragleave', (e) => {
+        if (!e.relatedTarget || !panel.contains(e.relatedTarget)) panel.classList.remove('is-dragover');
+    });
+    panel.addEventListener('drop', (e) => {
+        if (!hasFiles(e)) return;
+        e.preventDefault();
+        panel.classList.remove('is-dragover');
+        const file = imageFromList(e.dataTransfer.files);
+        if (file) setImage(file);
+        else showHintError('Choose one PNG, JPEG, WebP, or GIF image up to 5MB.');
+    });
 
     // Send button
     sendBtn.addEventListener('click', () => {

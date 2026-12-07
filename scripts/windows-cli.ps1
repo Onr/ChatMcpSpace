@@ -6,10 +6,14 @@ param(
     [string]$Message,
     [string]$Project,
     [ValidateSet('codex','claude','gemini')][string]$Provider,
-    [switch]$NoStart
+    [switch]$NoStart,
+    # update only: install without asking. An agent uses it after the owner
+    # confirmed the update in chat.
+    [switch]$Yes
 )
 $ErrorActionPreference = 'Stop'
-$OutputEncoding = [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+# A background update has no console window to set; its output goes to a log.
+try { $OutputEncoding = [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false) } catch { $OutputEncoding = [Text.UTF8Encoding]::new($false) }
 $Root = Join-Path $env:LOCALAPPDATA 'Jetspace'
 $Runner = Join-Path $Root 'windows-agent-runner.js'
 if ($env:OS -ne 'Windows_NT') { throw 'Use this CLI in native Windows PowerShell.' }
@@ -268,6 +272,7 @@ switch ($Command) {
         Write-Host 'jetspace list'
         Write-Host 'jetspace doctor (check installation and available providers; no credentials required)'
         Write-Host 'jetspace update (check for a newer version and install it after you confirm)'
+        Write-Host '  Or ask an agent in its chat to update Jetspace; it installs the update after you confirm there.'
         Write-Host 'jetspace refresh [NAME] (after an update or a new AI CLI install: restart running agents so they load the latest code and see the installed providers, after you confirm)'
         Write-Host 'jetspace send NAME "Message to the dashboard"'
         Write-Host ''
@@ -276,7 +281,7 @@ switch ($Command) {
         Write-Host 'Agents can be shared from the dashboard. In shared chats they can send files if the agent was allowed to edit files at setup; it saves them in the project''s .jetspace-shared-files folder (kept 7 days, ignored by git).'
         Write-Host 'To add an agent, run jetspace create, or ask an agent in its own chat to create one. It creates and starts it on this computer with its own settings.'
         Write-Host 'Chief of Staff and automatic runtime updates are not available here.'
-        Write-Host 'To update, run jetspace update. It stops your running agents, updates them and starts them again.'
+        Write-Host 'To update, run jetspace update, or ask an agent in its chat to update Jetspace. Either way it stops your running agents, updates them and starts them again.'
         Write-Host 'Agents run in the background until you stop them or Windows restarts or signs out. They do not start automatically at sign-in yet; use jetspace start NAME.'
         Write-Host 'If a run was interrupted, inspect the project before choosing retry (repeat) or skip (acknowledge).'
     }
@@ -387,10 +392,16 @@ switch ($Command) {
         }
         Write-Host "An update is available ($($Update.Changed -join ', '))." -ForegroundColor Cyan
         Write-Host 'Running agents stop briefly and start again. Your agents, settings and messages are kept.'
-        if ((Read-Host 'Install the update now? [y/N]') -notmatch '^(y|yes)$') {
+        if (-not $Yes -and (Read-Host 'Install the update now? [y/N]') -notmatch '^(y|yes)$') {
             Write-Host 'Not updated. Run jetspace update when you are ready.'
             return
         }
+        # Setup stops running agents and starts them again. If it fails after
+        # stopping them, start them here so no agent stays offline.
+        $WasRunning = @(& $Node.Source $Runner list | ForEach-Object {
+            $Parts = "$_" -split "`t", 3
+            if ($Parts.Count -eq 3 -and $Parts[1] -eq 'running') { $Parts[0] }
+        })
         # Setup verifies every file against the manifest; it runs in its own
         # process so this script can be replaced while it updates.
         $Setup = Join-Path ([IO.Path]::GetTempPath()) ('jetspace-setup-' + [guid]::NewGuid().ToString('N') + '.ps1')
@@ -404,6 +415,18 @@ switch ($Command) {
             try { & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $Setup -NoCreate }
             finally { [Environment]::SetEnvironmentVariable('PSModulePath', $ModulePath, 'Process') }
             if ($LASTEXITCODE -ne 0) { throw 'The update did not finish. See the error above; your previous version is still installed.' }
+        } catch {
+            $Now = @(& $Node.Source $Runner list | ForEach-Object {
+                $Parts = "$_" -split "`t", 3
+                if ($Parts.Count -eq 3 -and $Parts[1] -eq 'running') { $Parts[0] }
+            })
+            foreach ($Agent in $WasRunning) {
+                if ($Now -contains $Agent) { continue }
+                Write-Host "Starting $Agent again..."
+                & $Node.Source $Runner start $Agent
+                if ($LASTEXITCODE -ne 0) { Write-Warning "$Agent did not start again. Start it with: jetspace start $Agent" }
+            }
+            throw
         } finally { Remove-Item -LiteralPath $Setup -Force -ErrorAction SilentlyContinue }
         Write-Host 'Jetspace is updated.' -ForegroundColor Green
     }
