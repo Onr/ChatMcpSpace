@@ -1398,6 +1398,17 @@ function openSideChatPicker() {
   renderSideChatPickerList();
   picker.classList.remove('hidden');
   addBtn.setAttribute('aria-expanded', 'true');
+  // With side chats open the button sits after the last chat in the sideways
+  // scroll, so open the list just left of it instead of at a fixed spot.
+  picker.style.left = '';
+  picker.style.right = '';
+  const scroller = addBtn.offsetParent;
+  if (scroller && addBtn.closest('.dashboard-main-grid--multi-open')) {
+    if (typeof addBtn.scrollIntoView === 'function') addBtn.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    const pickerWidth = picker.offsetWidth || 320;
+    picker.style.right = 'auto';
+    picker.style.left = `${Math.max(scroller.scrollLeft + 8, addBtn.offsetLeft - pickerWidth - 10)}px`;
+  }
   setTimeout(() => search?.focus(), 50);
 }
 
@@ -2214,6 +2225,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   // Setup council minimize toggle (desktop only)
   setupCouncilMinimize();
   setupCouncilResizeHandle();
+  setupSideChatWheelScroll();
   setupCouncilListResizeHandle();
 
   // Setup loop toggle UI early (so it reflects persisted state)
@@ -2304,10 +2316,19 @@ document.addEventListener('DOMContentLoaded', async () => {
   bindMobileOverflowActionControls();
   setupMobileFastModeToggle();
 
-  // Stop polling when user navigates away
-  window.addEventListener('beforeunload', () => {
+  // Stop polling when the page is put away, and start again if it comes back.
+  // Feedback 12-08 10:48: polling stopped on beforeunload, which also fires
+  // when a link opens a page and Back restores the dashboard from the browser
+  // cache. Polling never restarted, so the agent list froze: messages still
+  // came in, but "working" never showed again until a reload.
+  window.addEventListener('pagehide', () => {
     stopAgentPolling();
     stopMessagePolling();
+  });
+  window.addEventListener('pageshow', (event) => {
+    if (!event.persisted) return;
+    startAgentPolling();
+    if (selectedAgentId && !isAgentLoopPausedFor(selectedAgentId)) startMessagePolling(selectedAgentId);
   });
 
   setupResponsiveCouncil();
@@ -3879,6 +3900,10 @@ function refreshManageGroupSelectionList() {
   if (!select || !selectionContainer) return;
 
   const group = currentGroups.find(g => g.groupId === select.value);
+  const nameInput = document.getElementById('manageGroupNameInput');
+  const descInput = document.getElementById('manageGroupDescInput');
+  if (nameInput) nameInput.value = group ? (group.groupName || '') : '';
+  if (descInput) descInput.value = group ? (group.description || '') : '';
   if (!group) {
     selectionContainer.innerHTML = '<p class="text-xs text-slate-500 px-2 py-3">No group selected</p>';
     if (countEl) countEl.textContent = '0';
@@ -3916,7 +3941,7 @@ function refreshManageGroupSelectionList() {
   }
 }
 
-function showEditGroupMembersModal() {
+function showEditGroupMembersModal(groupId = null) {
   if (currentGroups.length === 0) {
     if (typeof showWarningMessage === 'function') showWarningMessage('Create a group first');
     return;
@@ -3929,11 +3954,13 @@ function showEditGroupMembersModal() {
   const select = document.getElementById('manageGroupSelect');
   if (!modal || !title || !subtitle || !confirmBtn || !select) return;
 
-  title.textContent = 'Manage Group Members';
-  subtitle.textContent = 'Check agents to include in the group, uncheck to remove';
-  confirmBtn.textContent = 'Save Members';
+  title.textContent = 'Manage Groups';
+  subtitle.textContent = 'Rename a group, change its members or delete it';
+  confirmBtn.textContent = 'Save';
 
   populateGroupSelect('manageGroupSelect');
+  const preferredGroupId = groupId || activeGroupId;
+  if (preferredGroupId && currentGroups.some(g => g.groupId === preferredGroupId)) select.value = preferredGroupId;
   select.onchange = () => refreshManageGroupSelectionList();
   refreshManageGroupSelectionList();
 
@@ -3964,12 +3991,50 @@ async function submitEditGroupMembers() {
 
   const toAdd = Array.from(selectedIds).filter(id => !memberSet.has(id));
   const toRemove = Array.from(memberSet).filter(id => visibleIdSet.has(id) && !selectedIds.has(id));
-  if (toAdd.length === 0 && toRemove.length === 0) {
+  const nameInput = document.getElementById('manageGroupNameInput');
+  const descInput = document.getElementById('manageGroupDescInput');
+  const newName = nameInput ? nameInput.value.trim() : (group.groupName || '');
+  const newDescription = descInput ? descInput.value.trim() : (group.description || '');
+  if (!newName) {
+    if (typeof showWarningMessage === 'function') showWarningMessage('Group name cannot be empty');
+    if (nameInput) nameInput.focus();
+    return;
+  }
+  const detailsChanged = newName !== (group.groupName || '') || newDescription !== (group.description || '');
+  if (!detailsChanged && toAdd.length === 0 && toRemove.length === 0) {
     hideEditGroupMembersModal();
     return;
   }
 
   try {
+    if (detailsChanged) {
+      const response = await csrfFetch(`/api/user/groups/${encodeURIComponent(groupId)}`, {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-CSRF-Token': window.csrfToken
+        },
+        credentials: 'same-origin',
+        body: JSON.stringify({ name: newName, description: newDescription })
+      });
+      if (!response.ok) {
+        const err = await response.json().catch(() => ({}));
+        if (typeof showWarningMessage === 'function') showWarningMessage(err?.error?.message || 'Failed to update group');
+        return;
+      }
+      const data = await response.json().catch(() => ({}));
+      group.groupName = data?.group?.groupName || newName;
+      group.description = data?.group?.description ?? newDescription;
+      if (activeGroupId === groupId) {
+        const centerLabel = document.getElementById('councilCenterLabel') || document.querySelector('.council-center p');
+        const centerGroupText = document.getElementById('councilCenterGroupText');
+        if (centerLabel) centerLabel.textContent = group.groupName;
+        if (centerGroupText) centerGroupText.textContent = group.groupName;
+      }
+      cachedGroupPartition = null;
+      updateAgentListUI(currentAgentList);
+    }
+
     if (toAdd.length > 0) {
       const response = await csrfFetch(`/api/user/groups/${encodeURIComponent(groupId)}/members`, {
         method: 'POST',
@@ -4023,7 +4088,7 @@ async function submitEditGroupMembers() {
   }
 }
 
-function showDeleteGroupModal() {
+function showDeleteGroupModal(groupId = null) {
   if (currentGroups.length === 0) {
     if (typeof showWarningMessage === 'function') showWarningMessage('No groups to delete');
     return;
@@ -4033,6 +4098,7 @@ function showDeleteGroupModal() {
   if (!modal || !select) return;
 
   populateGroupSelect('deleteGroupSelect');
+  if (groupId && currentGroups.some(g => g.groupId === groupId)) select.value = groupId;
   modal.classList.remove('hidden');
   setTimeout(() => select.focus(), 50);
 }
@@ -4197,11 +4263,12 @@ function setupGroupUIHandlers() {
     });
   }
 
-  const menuDeleteBtn = document.getElementById('groupMenuDeleteGroupBtn');
-  if (menuDeleteBtn) {
-    menuDeleteBtn.addEventListener('click', () => {
-      hideGroupManagementMenu();
-      showDeleteGroupModal();
+  const manageDeleteBtn = document.getElementById('manageGroupDeleteBtn');
+  if (manageDeleteBtn) {
+    manageDeleteBtn.addEventListener('click', () => {
+      const groupId = document.getElementById('manageGroupSelect')?.value || null;
+      hideEditGroupMembersModal();
+      showDeleteGroupModal(groupId);
     });
   }
 
@@ -6656,6 +6723,42 @@ function setupAgentControls() {
       const agentName = getResolvedSelectedAgentName();
       if (!agentName) return;
 
+      // Feedback 12-07 12:30: Stop ends the task in progress, not the agent.
+      // The runner then replies with what it had done and takes the next
+      // message. Only a runner that cannot stop one turn is shut down, and
+      // only after the owner confirms, because it stays off until restarted.
+      const stopAgent = Array.isArray(currentAgentList) ? currentAgentList.find((agent) => agent.agentId === selectedAgentId) : null;
+      const stopPrivate = selectedChatContext?.mode !== 'shared';
+      const stopQueue = stopPrivate && stopAgent?.isWorking === true ? getChatQueueState() : { inProgressId: null };
+      if (stopPrivate && stopAgent?.supportsInterrupt === true && stopQueue.inProgressId) {
+        stopBtn.disabled = true;
+        try {
+          const response = await csrfFetch(`/api/user/agents/${encodeURIComponent(selectedAgentId)}/interrupt`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': window.csrfToken },
+            credentials: 'same-origin',
+            body: JSON.stringify({ messageId: stopQueue.inProgressId })
+          });
+          if (response.ok) {
+            markInterruptRequested(stopQueue.inProgressId);
+            showSuccessMessage('Stopping the current task. It can take up to 30 seconds. The agent then says what it had done and waits for your next message.');
+          } else {
+            const errorData = await readErrorPayload(response);
+            if (errorData?.error?.code === 'TURN_ALREADY_FINISHED') showSuccessMessage('The task had already finished, so nothing was stopped.');
+            else showErrorMessage(`The task could not be stopped: ${errorData?.error?.message || `HTTP ${response.status}`}`);
+          }
+        } catch (error) {
+          showErrorMessage(`The task could not be stopped: ${error.message || 'network error'}`);
+        } finally {
+          stopBtn.disabled = false;
+        }
+        return;
+      }
+      const shutdownNote = stopAgent?.isWorking === true
+        ? `${agentName} cannot stop just this task${!stopPrivate ? ' in a shared chat' : stopAgent?.supportsInterrupt === true ? ', because it is not working on one of your messages' : ' until it is updated'}. Stop shuts it down: it takes no new messages until it is started again on its computer. Shut it down?`
+        : `${agentName} is not working on a task. Stop shuts it down: it takes no new messages until it is started again on its computer. Shut it down?`;
+      if (typeof window.confirm === 'function' && !window.confirm(shutdownNote)) return;
+
       stopBtn.disabled = true;
       stopBtn.innerHTML = '<svg class="w-3.5 h-3.5 animate-spin" fill="none" viewBox="0 0 24 24"><circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle><path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path></svg>';
 
@@ -6670,7 +6773,7 @@ function setupAgentControls() {
         });
 
         if (response.ok) {
-          showSuccessMessage('Stop requested. Agent will halt shortly.');
+          showSuccessMessage('Shutting the agent down. Start it again on its computer to send it new messages.');
         } else {
           const data = await response.json();
           showErrorMessage(data.error?.message || 'Failed to stop agent');
@@ -10290,12 +10393,20 @@ function createMessageElement(message) {
       ? `<span class="all-chats-agent-label">${escapeHtml(message.agentName)}</span>`
       : '';
 
+    // Shared chats: who can see the reply sits on the agent's name row, so
+    // it does not take a row of its own inside the bubble.
+    const sharedInfoHtml = renderSharedMessageInfo(message);
+    const senderRowHtml = agentNameLabel && sharedInfoHtml
+      ? `<div class="message-sender-row">${agentNameLabel}${sharedInfoHtml}</div>`
+      : agentNameLabel;
+    const richBubbleClass = message._richData && message.sharedConversationId ? 'message-bubble--rich' : '';
+
     div.innerHTML = `
       <div class="flex justify-start min-w-0 max-w-full">
         <div class="message-row-body min-w-0 max-w-full">
-          ${agentNameLabel}
-          <div class="message-bubble p-3 ${priorityClass} ${urgentClass} ${hiddenClass}">
-            ${renderSharedMessageInfo(message)}
+          ${senderRowHtml}
+          <div class="message-bubble p-3 ${priorityClass} ${urgentClass} ${hiddenClass} ${richBubbleClass}">
+            ${agentNameLabel ? '' : sharedInfoHtml}
             ${message.urgent ? '<span class="inline-block px-2 py-0.5 text-xs font-semibold text-red-200 bg-red-500/20 rounded mb-2">URGENT</span>' : ''}
             <div class="message-content text-sm text-slate-100 leading-relaxed space-y-2">${contentHtml}</div>
             <div class="message-footer">
@@ -10425,9 +10536,11 @@ function createMessageElement(message) {
       <div class="flex justify-end">
         <div>
           ${userAgentNameLabel}
+          ${sharedSenderLabel && message.sharedAudienceLabel
+            ? `<div class="message-sender-row message-sender-row--user">${sharedSenderLabel}${renderSharedMessageInfo(message)}</div>`
+            : ''}
           <div class="message-bubble message-bubble--user${hiddenClass} p-3 text-right">
-            ${sharedSenderLabel}
-            ${renderSharedMessageInfo(message)}
+            ${sharedSenderLabel && message.sharedAudienceLabel ? '' : `${sharedSenderLabel}${renderSharedMessageInfo(message)}`}
             <div class="message-content text-sm text-slate-100 leading-relaxed space-y-2">${userContentHtml}</div>
             <div class="message-footer">
               <p class="message-timestamp text-xs text-slate-400">${formatTimestamp(message.timestamp)}${readIcon}</p>
@@ -12260,9 +12373,28 @@ function renderMessageMarkdown(text) {
  * browser cannot load. Show a visible note instead of a silently broken image.
  */
 function replaceUnreachableImages(html) {
-  if (!html.includes('<img')) return html;
+  if (!html.includes('<img') && !html.includes('<a')) return html;
   const template = document.createElement('template');
   template.innerHTML = html;
+  // Links work the same way: a web link opens in a new tab so the chat stays
+  // open, and a link to a file on the agent's computer (C:\..., file://, a
+  // relative path) says so instead of looking clickable and doing nothing.
+  template.content.querySelectorAll('a').forEach(link => {
+    const href = (link.getAttribute('href') || '').trim();
+    if (/^(https?:|mailto:)/i.test(href)) {
+      link.setAttribute('target', '_blank');
+      link.setAttribute('rel', 'noopener noreferrer');
+      return;
+    }
+    const note = document.createElement('span');
+    note.className = 'message-link-unavailable';
+    note.title = 'This link points to a file on the agent\'s computer, so the browser cannot open it. Ask the agent to attach the file or show it in Agent Space.';
+    note.textContent = link.textContent;
+    const where = document.createElement('small');
+    where.textContent = ' (on the agent\'s computer)';
+    note.appendChild(where);
+    link.replaceWith(note);
+  });
   template.content.querySelectorAll('img').forEach(img => {
     const src = (img.getAttribute('src') || '').trim();
     if (/^(https?:|data:image\/|blob:)/i.test(src)) return;
@@ -12821,10 +12953,12 @@ function updateVoiceToggleButtonUI(isEnabled) {
     voiceToggleBtn.classList.remove('text-slate-400');
     voiceToggleBtn.classList.add('text-emerald-400', 'border-emerald-400/50', 'bg-emerald-400/10');
     if (label) label.textContent = 'Voice On';
+    voiceToggleBtn.title = 'Voice On';
   } else {
     voiceToggleBtn.classList.add('text-slate-400');
     voiceToggleBtn.classList.remove('text-emerald-400', 'border-emerald-400/50', 'bg-emerald-400/10');
     if (label) label.textContent = 'Voice Off';
+    voiceToggleBtn.title = 'Voice Off';
   }
 }
 
@@ -16484,6 +16618,39 @@ function setupCouncilMinimize() {
     // Trigger resize
     window.dispatchEvent(new Event('resize'));
   });
+}
+
+// A mouse wheel only scrolls up/down, but the side-chat strip scrolls
+// sideways. When the pointer is on the strip itself (the bar under the chats,
+// the gaps between them, or the + button), turn the wheel into a sideways
+// scroll. Over a chat, leave the wheel alone so its messages scroll.
+function setupSideChatWheelScroll() {
+  const container = document.getElementById('multiChatContainer');
+  if (!container || container.dataset.sideChatWheelBound === 'true') return;
+  container.dataset.sideChatWheelBound = 'true';
+
+  container.addEventListener('wheel', (event) => {
+    if (event.ctrlKey || event.defaultPrevented) return;
+    const target = event.target;
+    const onStrip = target === container ||
+      (target && typeof target.closest === 'function' && target.closest('#sideChatAddBtn'));
+    if (!onStrip) return;
+    if (container.scrollWidth <= container.clientWidth + 1) return;
+    // Trackpads already scroll sideways; only translate a mostly vertical wheel.
+    if (Math.abs(event.deltaY) <= Math.abs(event.deltaX)) return;
+
+    let delta = event.deltaY;
+    if (event.deltaMode === 1) delta *= 16;
+    else if (event.deltaMode === 2) delta *= container.clientWidth;
+
+    const maxLeft = container.scrollWidth - container.clientWidth;
+    const atStart = container.scrollLeft <= 0 && delta < 0;
+    const atEnd = container.scrollLeft >= maxLeft - 1 && delta > 0;
+    // Swallow it even at the ends so the page itself does not move instead.
+    event.preventDefault();
+    if (atStart || atEnd) return;
+    container.scrollBy({ left: delta, behavior: 'auto' });
+  }, { passive: false });
 }
 
 function setupCouncilResizeHandle() {

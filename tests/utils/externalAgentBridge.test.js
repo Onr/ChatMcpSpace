@@ -103,6 +103,33 @@ describe('External agent bridge', () => {
     expect(releaseRuntime).toBeDefined();
   });
 
+  // Feedback 12-07 12:30: after Stop the agent says what it had done so far.
+  it('uses the runner summary after a stop, and the fixed note when the summary fails', async () => {
+    const summaries = [async (p, instruction, error) => `Stopped at your request. Edited two files. (${instruction}) [${error.progressLog}]`, async () => { throw new Error('offline'); }];
+    for (const [index, summary] of summaries.entries()) {
+      const state = fixture();
+      const target = state.pending.id;
+      const runtime = jest.fn((_url, options) => new Promise((resolve, reject) => {
+        options.signal.addEventListener('abort', () => reject(Object.assign(new Error('stopped'), { progressLog: 'wrote a.py' })), { once: true });
+      }));
+      const bridge = new Bridge(state, { fetchImpl: runtime, runtimeKey: 'local-key' });
+      bridge.interruptedReply = jest.fn(summary);
+      let heartbeats = 0;
+      bridge.api = jest.fn(async route => (route === '/heartbeat'
+        ? (++heartbeats === 1 ? { interrupt: null } : { interrupt: { messageId: target } }) : {}));
+      const running = bridge.completePending();
+      await new Promise(resolve => setImmediate(resolve));
+      await bridge.heartbeat();
+      await running;
+      const text = open(bridge.api.mock.calls.find(([route]) => route === '/messages')[1].content, state.key);
+      expect(bridge.interruptedReply).toHaveBeenCalledTimes(1);
+      expect(bridge.interruptedReply.mock.calls[0][1]).toContain('Make a useful change.');
+      if (index === 0) expect(text).toBe('Stopped at your request. Edited two files. (Make a useful change.) [wrote a.py]');
+      else expect(text).toContain('Stopped at your request before I finished');
+      expect(state.pending).toBeNull();
+    }
+  });
+
   it('never aborts a different turn and reports a stale interrupt as handled', async () => {
     const state = fixture();
     const runtime = jest.fn().mockResolvedValue({ ok: true, json: async () => ({ choices: [{ message: { content: 'Finished normally.' } }] }) });

@@ -210,3 +210,41 @@ body.dashboard-shared-chat #mainInteractiveSpace { display: none !important; }
 .agent-only-toggle[hidden] { display: none; }
 .agent-only-toggle:hover { color: #fde68a; border-color: #fbbf2466; }
 .agent-only-toggle--on, .agent-only-toggle[aria-pressed="true"] { color: #fcd34d; border-color: #fbbf24aa; background: #fbbf2414; }
+/* Feedback 12-07 13:09: the "Visible to …" tag shares the sender's name row
+   instead of taking its own row, and its explanation opens as a small popover. */
+.message-sender-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  min-width: 0;
+  margin-bottom: 0.2rem;
+}
+.message-sender-row--user { justify-content: flex-end; }
+.message-sender-row .all-chats-agent-label { margin-bottom: 0; }
+.message-sender-row .shared-message-visibility { position: relative; min-width: 0; }
+.message-sender-row .shared-message-audience { margin: 0; padding: 1px 7px; font-size: 10.5px; line-height: 1.45; }
+.message-sender-row .shared-message-audience svg { width: 12px; height: 12px; margin-top: 1px; }
+.message-sender-row .shared-message-visibility-hint {
+  position: absolute;
+  z-index: 20;
+  top: calc(100% + 4px);
+  left: 0;
+  width: max-content;
+  max-width: min(32ch, 70vw);
+  margin: 0;
+  padding: 6px 9px;
+  border: 1px solid #334155;
+  border-radius: 8px;
+  background: #0f172a;
+  box-shadow: 0 8px 20px #0008;
+}
+.message-sender-row--user .shared-message-visibility-hint { left: auto; right: 0; }
+/* A page from the agent (chart, table, form) gets room to breathe: a wider
+   bubble, one border instead of two, and the type badge on the title row. */
+.message-row-body:has(> .message-bubble--rich) { width: min(680px, 100%); }
+.message-bubble--rich { width: 100%; }
+.message-bubble--rich .rich-content-wrapper { margin: 0.25rem 0 0; border-color: rgba(6, 182, 212, 0.18); background: rgba(2, 6, 23, 0.35); }
+.message-bubble--rich .rich-content-badge { position: absolute; top: 0.6rem; right: 0.7rem; margin: 0; }
+.message-bubble--rich .rich-content-header { padding: 0.7rem 7.5rem 0 0.85rem; }
+.message-bubble--rich .rich-content-body { padding: 0.6rem 0.85rem 0.85rem; overflow-x: auto; }

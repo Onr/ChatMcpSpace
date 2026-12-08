@@ -8333,6 +8333,24 @@ main>*:nth-child(3) {
     border-color: rgba(167, 243, 208, 0.9);
   }
 
+  /* With side chats open the container scrolls sideways, and an absolutely
+     placed button scrolled into the middle of a chat. Put it after the last
+     chat instead, where it never covers a message. */
+  .dashboard-main-grid--multi-open #multiChatContainer > .side-chat-add-btn {
+    position: relative;
+    top: auto;
+    right: auto;
+    order: 9999;
+    align-self: center;
+    margin-left: calc(var(--multi-chat-gap, 1.25rem) * -0.4);
+    transform: none;
+  }
+
+  .dashboard-main-grid--multi-open #multiChatContainer > .side-chat-add-btn:hover,
+  .dashboard-main-grid--multi-open #multiChatContainer > .side-chat-add-btn:focus-visible {
+    transform: scale(1.06);
+  }
+
   .side-chat-picker {
     position: absolute;
     top: 50%;
@@ -8572,6 +8590,20 @@ main>*:nth-child(3) {
   flex-shrink: 0;
   gap: 0.5rem;
   min-width: 0;
+}
+
+/* Feedback 12-08 13:19: the header is the handle that moves a side chat;
+   everywhere else, pressing and dragging selects text. */
+.chat-tile .chat-tile__header {
+  cursor: grab;
+}
+
+.chat-tile .chat-tile__header :is(button, a, [role="button"]) {
+  cursor: pointer;
+}
+
+.chat-tile.chat-tile--dragging .chat-tile__header {
+  cursor: grabbing;
 }
 
 .chat-tile__agent-info {
@@ -9983,4 +10015,211 @@ a:focus-visible, select:focus-visible, summary:focus-visible, textarea:focus-vis
   .agent-seat--working .council-agent-sphere { animation: none; }
   .council-working-aura__spark { display: none; }
   .council-working-aura__ring { background: conic-gradient(rgba(251, 191, 36, 0.9), rgba(56, 189, 248, 0.9), rgba(251, 191, 36, 0.9)); }
+}
+
+/* Council header on desktop: the actions must stay inside the panel at any
+   council width. Labels never wrap, and when the panel is narrow (side chats
+   open, or resized) the actions become round icon buttons. Fast Mode moves
+   these actions into a fixed dropdown, so it is left out: a size container
+   would become the dropdown's containing block. */
+@media (min-width: 1024px) and (hover: hover) and (pointer: fine) {
+  body:not(.dashboard-fast-mode) #mobileHeader {
+    container-type: inline-size;
+    container-name: council-header;
+  }
+
+  body:not(.dashboard-fast-mode) #mobileHeader .council-header-actions > * {
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+
+  @container council-header (max-width: 600px) {
+    .council-header-actions {
+      gap: 0.4rem !important;
+      flex-wrap: nowrap !important;
+      margin-left: 0.5rem;
+    }
+
+    .council-header-actions > button,
+    .council-header-actions > a {
+      width: 2rem;
+      height: 2rem;
+      padding: 0 !important;
+      justify-content: center;
+    }
+
+    .council-header-actions > button > span,
+    .council-header-actions > a > span {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      overflow: hidden;
+      clip: rect(0 0 0 0);
+      white-space: nowrap;
+    }
+
+    .council-header-actions svg {
+      width: 0.9rem;
+      height: 0.9rem;
+    }
+  }
+
+  @container council-header (max-width: 360px) {
+    .council-header-title {
+      font-size: 1.05rem;
+    }
+  }
+}
+
+/* Manage Groups: keep the destructive action apart from Save. */
+#manageGroupDeleteBtn {
+  margin-right: auto;
+}
+
+/* Desktop: the dashboard used a fixed calc(100vh - 8rem), but the site bar and
+   page padding take ~170px, so the window always scrolled ~42px for nothing.
+   Lay the page out as a column instead: the dashboard gets exactly the space
+   left under the site bar (and the email banner, if shown). */
+@media (min-width: 1024px) {
+  body:has(#dashboardRoot):not(.dashboard-mobile) {
+    min-height: 0;
+    height: 100vh;
+    height: 100dvh;
+    display: flex;
+    flex-direction: column;
+  }
+
+  body:has(#dashboardRoot):not(.dashboard-mobile) > #mainContent {
+    flex: 1 1 auto;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+  }
+
+  body:has(#dashboardRoot):not(.dashboard-mobile) #dashboardRoot {
+    flex: 1 1 auto;
+    height: auto;
+    min-height: 0;
+  }
+
+  /* The page-enter slide moves the content 20px down for a moment, which
+     would flash a window scrollbar now that the dashboard fits exactly. */
+  body:has(#dashboardRoot):not(.dashboard-mobile) > #mainContent,
+  body:has(#dashboardRoot):not(.dashboard-mobile) > #mainContent > * {
+    animation-name: dashboardFadeIn;
+  }
+}
+
+@keyframes dashboardFadeIn {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+/* Feedback 12-07 11:36: links to files on the agent's computer looked like
+   links but did nothing. They now read as plain text with a short note. */
+.message-link-unavailable {
+  color: #cbd5e1;
+  text-decoration: underline dotted rgba(148, 163, 184, 0.6);
+  text-underline-offset: 3px;
+  cursor: help;
+}
+.message-link-unavailable small { color: #94a3b8; font-size: 0.85em; }
+
+/* Side chats: what the agent is doing (feedback 12-07 12:52). */
+.chat-tile__status-line {
+  flex-shrink: 0;
+  margin: 0 0.75rem 0.4rem;
+  padding: 0.3rem 0.6rem;
+  border: 1px solid rgba(245, 158, 11, 0.3);
+  border-radius: 0.6rem;
+  background: rgba(245, 158, 11, 0.08);
+  color: #fcd34d;
+  font-size: 0.7rem;
+  line-height: 1.35;
+}
+.chat-tile__status-line[data-tone="offline"] {
+  border-color: rgba(248, 113, 113, 0.35);
+  background: rgba(248, 113, 113, 0.08);
+  color: #fca5a5;
+}
+.chat-tile__status-line[data-tone="working"]::before {
+  content: '';
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  margin-right: 0.4rem;
+  border-radius: 50%;
+  background: #f59e0b;
+  vertical-align: middle;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .chat-tile__status-line[data-tone="working"]::before { animation: queued-chip-pulse 1.5s ease-in-out infinite; }
+}
+.chat-tile__messages[data-agent-working="true"] > [data-message-type="user_message"]:not([data-read="true"]) ~ [data-message-type="user_message"]:not([data-read="true"]) .message-read-indicator--delivered::after {
+  content: 'Queued';
+  display: inline-block;
+  margin-left: 0.3rem;
+  padding: 0 0.35rem;
+  border: 1px solid rgba(245, 158, 11, 0.4);
+  border-radius: 9999px;
+  background: rgba(245, 158, 11, 0.14);
+  color: #fbbf24;
+  font-size: 0.6rem;
+  font-weight: 600;
+  line-height: 1rem;
+  vertical-align: middle;
+}
+
+/* Feedback 12-07 11:36: the side-chat message box matches the main chat
+   (same text size, height, attach buttons, Stop and Send pills). */
+.chat-tile__input-area .chat-tile__textarea {
+  font-size: 0.875rem;
+  line-height: 1.45;
+  padding: 0.75rem 6rem 0.75rem 0.75rem;
+  min-height: 84px;
+  max-height: 160px;
+}
+.chat-tile__send-btn {
+  gap: 0.35rem;
+  white-space: nowrap;
+}
+.chat-tile__send-btn .send-spaceship-icon {
+  width: 1rem;
+  height: 1rem;
+  flex: 0 0 auto;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  transform: rotate(18deg);
+}
+.chat-tile__send-btn .send-spaceship-flame { stroke: #f59e0b; }
+.chat-tile__send-btn:disabled { opacity: 0.6; cursor: not-allowed; box-shadow: none; }
+/* A very narrow side chat keeps the icons and drops the words. */
+.chat-tile__input-area { container-type: inline-size; }
+/* The form fills the tile, like the main chat's composer. */
+.chat-tile__input-area > .chat-tile__form { flex: 1 1 auto; min-width: 0; }
+@container (max-width: 360px) {
+  .chat-tile__btn-label { display: none; }
+}
+
+/* With side chats open, the main chat sits a little raised above them. */
+@media (min-width: 1025px) {
+  .dashboard-main-grid.dashboard-main-grid--multi-open > #multiChatContainer > .chat-tile--main,
+  .dashboard-main-grid.dashboard-main-grid--multi-open .chat-tile--main {
+    box-shadow: 0 22px 48px -18px rgba(0, 0, 0, 0.8), 0 0 0 1px rgba(110, 231, 183, 0.22), 0 0 28px -10px rgba(52, 211, 153, 0.35);
+    border-color: rgba(110, 231, 183, 0.28);
+  }
+}
+
+/* Side chat showing a chat shared in place (feedback 12-07 13:22). */
+.chat-tile__shared-note {
+  flex-shrink: 0;
+  padding: 0.3rem 0.75rem;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+  color: #a7f3d0;
+  font-size: 0.65rem;
+  line-height: 1.35;
+  background: rgba(52, 211, 153, 0.06);
 }

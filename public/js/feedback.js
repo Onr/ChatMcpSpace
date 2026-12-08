@@ -200,13 +200,28 @@ function initializeFeedbackWidget() {
             if (message) body.append('message', message);
             body.append('pageUrl', window.location.href);
             if (selectedImage) body.append('image', selectedImage, selectedImage.name);
-            const response = await fetch('/api/user/feedback', {
+            const post = () => fetch('/api/user/feedback', {
                 method: 'POST',
                 headers: {
                     'X-CSRF-Token': window.csrfToken || ''
                 },
                 body
             });
+            let response = await post();
+            // A page left open for a long time can hold an old security token.
+            // The server rejects it before saving anything, so get a fresh
+            // token and send once more instead of losing the feedback.
+            if (response.status === 403) {
+                const data = await response.clone().json().catch(() => null);
+                if (String(data?.error?.code || '').startsWith('CSRF_TOKEN')) {
+                    const fresh = await fetch('/csrf-token', { credentials: 'same-origin', cache: 'no-store' }).catch(() => null);
+                    const token = fresh?.ok ? (await fresh.json().catch(() => null))?.csrfToken : null;
+                    if (token) {
+                        window.csrfToken = token;
+                        response = await post();
+                    }
+                }
+            }
 
             if (response.ok) {
                 clearDraft();

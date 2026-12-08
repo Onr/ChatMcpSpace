@@ -905,6 +905,61 @@
     if (epoch !== contextEpoch) return [];
     return combinedTimeline();
   }
+  // Side chats (feedback 12-07 13:22): a side chat for an agent whose chat is
+  // shared in place shows that shared chat, not the old private one. These two
+  // work on the room they are given and never touch the main chat's state.
+  async function readRoomTail(context, { limit = 40 } = {}) {
+    if (!context || context.mode !== 'shared') throw new Error('Shared conversation context is unavailable.');
+    await initializeIdentity();
+    const { roomData, keys } = await refreshRoom(context);
+    const page = await api('/' + context.conversationId + '/messages?' +
+      new URLSearchParams({ before: '9223372036854775807', limit: String(Math.max(1, Math.min(200, limit))) }));
+    const messages = [];
+    for (const message of page) {
+      const fromAgent = Boolean(message.sender_agent_id);
+      const base = {
+        messageId: message.id, timestamp: message.created_at, sharedConversationId: context.conversationId,
+        sharedSequence: Number(message.seq), agentName: fromAgent ? context.agentName : undefined,
+        senderName: fromAgent ? undefined : actorLabel(message, roomData), serverReceived: true
+      };
+      if (message.deleted_at) { messages.push({ ...base, type: fromAgent ? 'agent_message' : 'user_message', content: 'Message removed', readAt: null }); continue; }
+      const key = keys.get(Number(message.key_version));
+      if (!key) continue;
+      let value;
+      try { value = await C.decrypt(key, message.payload, `${context.conversationId}:${message.key_version}`); }
+      catch (_) { continue; }
+      const files = Array.isArray(value?.files) ? value.files.map(file => file?.name).filter(Boolean) : [];
+      const text = String(value?.text || '') + (files.length ? `${value?.text ? '\n\n' : ''}📎 ${files.join(', ')} (open the main chat to download)` : '');
+      messages.push({
+        ...base,
+        type: fromAgent ? (message.kind === 'question' ? 'agent_question' : 'agent_message') : 'user_message',
+        content: text,
+        readAt: message.agent_read_at || null,
+        deliveryState: message.agent_read_at ? 'read' : 'delivered'
+      });
+    }
+    return messages.sort((a, b) => a.sharedSequence - b.sharedSequence);
+  }
+  // Text only, visible to everyone in the chat (files and Only agent stay in
+  // the main chat, which has the controls for them).
+  async function sendRoomText(context, text) {
+    if (!context || context.mode !== 'shared') throw new Error('Shared conversation context is unavailable.');
+    if (!context.capabilities?.send) throw new Error('You cannot send messages in this conversation yet.');
+    const trimmed = String(text || '').trim();
+    if (!trimmed) throw new Error('Write a message before sending.');
+    await initializeIdentity({ promptUnlock: true });
+    const { roomData, keys } = await refreshRoom(context, { allowRotation: true });
+    if (roomData?.room?.rotation_required) throw new Error('Conversation keys are being rotated. Wait for access to be restored.');
+    const version = Number(roomData.room.key_version);
+    if (!keys.has(version)) throw new Error('Conversation key unavailable. Your draft is still in the composer.');
+    const body = {
+      id: crypto.randomUUID(), keyVersion: version,
+      payload: await C.encrypt(keys.get(version), { text: trimmed, files: [] }, `${context.conversationId}:${version}`),
+      addressedTo: [], replyTo: [], fileIds: []
+    };
+    await api('/' + context.conversationId + '/messages', body);
+    return { messageId: body.id };
+  }
   async function loadOlderTimeline() {
     if (!(timelineHasOlder || ownerHistory.hasMore) || activeContext?.mode !== 'shared') return combinedTimeline();
     if (olderRequest?.epoch === contextEpoch) return olderRequest.promise;
@@ -1032,6 +1087,31 @@
     if (epoch !== contextEpoch || activeContext?.conversationId !== context.conversationId) return [];
     return loadTimeline();
   }
+  // The bottom access notice can always be closed. A closed message stays
+  // closed while the same problem repeats; a different problem shows again.
+  let dismissedAccessNotice = '';
+  let accessTimeoutSeen = false;
+  function ensureAccessNoticeClose(notice) {
+    if (!notice || notice.querySelector('[data-sharing-notice-close]')) return;
+    const close = document.createElement('button');
+    close.type = 'button';
+    close.dataset.sharingNoticeClose = 'true';
+    close.className = 'sharing-access-notice-close';
+    close.setAttribute('aria-label', 'Close this notice');
+    close.title = 'Close';
+    close.textContent = '\u00d7';
+    close.style.cssText = 'position:absolute;top:6px;right:8px;min-width:32px;min-height:32px;border-radius:8px;background:transparent;color:#cbd5e1;font-size:20px;line-height:1;border:0;cursor:pointer';
+    close.addEventListener('click', () => {
+      const text = document.getElementById('sharingAccessNoticeText');
+      dismissedAccessNotice = text?.dataset.recoveryOutcome === 'true' ? '' : (text?.textContent || '');
+      if (text) delete text.dataset.recoveryOutcome;
+      notice.hidden = true;
+    });
+    if (!notice.classList?.contains('fixed')) notice.style.position = 'relative';
+    const text = document.getElementById('sharingAccessNoticeText');
+    if (text) text.style.paddingRight = '28px';
+    notice.prepend(close);
+  }
   function maintainOwnedAccess(contexts) {
     if (accessMaintenance) return accessMaintenance;
     const owned = contexts.filter(item => item.mode === 'shared' && item.role === 'owner');
@@ -1061,15 +1141,24 @@
       const failures = results.map((result, index) => ({ ...result, context: owned[index] }))
         .filter(result => result.status === 'rejected');
       const notice = document.getElementById('sharingAccessNotice');
+      // A single slow request (a sleeping laptop, a busy page load) is retried
+      // by the next upkeep pass 5 seconds later. Only a timeout that repeats
+      // is worth a notice; every other failure shows straight away.
+      const transient = failures.length > 0 && failures.every(result => result.reason?.code === 'REQUEST_TIMEOUT');
+      const hideTransient = transient && !accessTimeoutSeen;
+      accessTimeoutSeen = transient;
       if (notice) {
+        ensureAccessNoticeClose(notice);
         const text = document.getElementById('sharingAccessNoticeText');
         // Keep a recovery outcome visible; upkeep only hides what it showed.
         const keepOutcome = failures.length === 0 && text?.dataset.recoveryOutcome === 'true';
-        if (!keepOutcome) notice.hidden = failures.length === 0;
-        if (text && failures.length) { delete text.dataset.recoveryOutcome; text.className = 'text-sm text-amber-100'; }
+        const message = failures.length ? `Access setup for ${[...new Set(failures.map(result => result.context.agentName || 'your agent'))].join(', ')}: ${failures[0].reason?.message || 'Please retry.'}` : '';
+        if (!keepOutcome) notice.hidden = failures.length === 0 || hideTransient || message === dismissedAccessNotice;
+        if (!failures.length && !keepOutcome) dismissedAccessNotice = '';
+        if (text && failures.length && !hideTransient) { delete text.dataset.recoveryOutcome; text.className = 'text-sm text-amber-100'; }
         const unlock = document.getElementById('sharingAccessUnlock');
         const locked = failures.some(result => result.reason?.code === 'ENCRYPTION_LOCKED');
-        if (text && failures.length) text.textContent = `Access setup for ${[...new Set(failures.map(result => result.context.agentName || 'your agent'))].join(', ')}: ${failures[0].reason?.message || 'Please retry.'}`;
+        if (text && failures.length && !hideTransient) text.textContent = message;
         if (unlock) unlock.hidden = !locked;
       }
       for (const failure of failures) traceSend('keys:maintenance:error', { conversationId: failure.context.conversationId, message: failure.reason?.message });
@@ -1090,6 +1179,7 @@
       const allContexts = await response.json();
       root.CouncilSharing?.updateContexts(allContexts);
       root.RecentChats?.updateContexts(allContexts);
+      root.MultiChatManager?.updateContexts?.(allContexts);
       const selectedContext = root.DashboardHelpers?.getSelectedChatContext?.();
       if (selectedContext?.state === 'preparing' && !preparingContextRefresh) {
         const latest = allContexts.find(item => item.agentId === selectedContext.agentId && item.role === 'owner');
@@ -1328,7 +1418,7 @@
 
   root.InPlaceChat = { readDmOwnerCopy, refreshList, resolveAgentContext, setContext, getContext: () => activeContext, loadTimeline, loadOlderTimeline,
     hasOlderMessages, isLoadingOlder: () => olderRequest?.epoch === contextEpoch, sendMessage, answerQuestion, leaveConversation,
-    maintainOwnedAccess, prepareOwnerShare, encryptImportedPayload, encryptImportedFile, decryptSharedFile, ensureIdentity: () => initializeIdentity({ promptUnlock: true }), getRoomKeys, recoverSharedIdentity: () => runRecoveryFromButton(null) };
+    maintainOwnedAccess, readRoomTail, sendRoomText, prepareOwnerShare, encryptImportedPayload, encryptImportedFile, decryptSharedFile, ensureIdentity: () => initializeIdentity({ promptUnlock: true }), getRoomKeys, recoverSharedIdentity: () => runRecoveryFromButton(null) };
   // dashboard.js also selects the remembered private agent during
   // DOMContentLoaded. Run deep-link selection after that initialization so it
   // cannot immediately replace the requested shared context.
@@ -1410,5 +1500,11 @@
     }
   });
   document.getElementById('sharingAccessUnlock')?.addEventListener('click', () => root.DashboardHelpers?.unlockEncryption?.());
-  document.getElementById('sharingAccessRetry')?.addEventListener('click', () => { void refreshList(); });
+  ensureAccessNoticeClose(document.getElementById('sharingAccessNotice'));
+  document.getElementById('sharingAccessRetry')?.addEventListener('click', () => {
+    // Retry always shows its own result, even for a message closed before.
+    dismissedAccessNotice = '';
+    accessTimeoutSeen = true;
+    void refreshList();
+  });
 })(window);

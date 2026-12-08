@@ -509,3 +509,83 @@ test('an old /shared#recover link lands on the dashboard with the Recover button
   expect(recovered).toHaveLength(1);
   expect(document.getElementById('sharingAccessNoticeText').textContent).toContain('Done.');
 });
+
+// Feedback 12-07 13:58: "Access setup … The connection is taking too long"
+// stayed on screen with no way to close it.
+describe('access notice after a slow connection', () => {
+  function slowRoom() {
+    const ordinary = window.fetch;
+    const realSetTimeout = window.setTimeout;
+    window.setTimeout = (fn, ms, ...args) => realSetTimeout(fn, ms >= 15000 ? 0 : ms, ...args);
+    window.fetch = jest.fn((url, options = {}) => (url === '/api/user/shared/room'
+      ? new Promise((_, reject) => options.signal.addEventListener('abort', () => reject(new Error('aborted'))))
+      : ordinary(url, options)));
+    return () => { window.fetch = ordinary; window.setTimeout = realSetTimeout; };
+  }
+
+  test('one slow pass shows nothing; a repeat shows a notice that can be closed and stays closed', async () => {
+    mount({ pendingMembers: false });
+    const restore = slowRoom();
+    const notice = document.getElementById('sharingAccessNotice');
+    const [first] = await window.InPlaceChat.maintainOwnedAccess([owner('room')]);
+    expect(first.reason.code).toBe('REQUEST_TIMEOUT');
+    expect(notice.hidden).toBe(true);
+    await window.InPlaceChat.maintainOwnedAccess([owner('room')]);
+    expect(notice.hidden).toBe(false);
+    expect(document.getElementById('sharingAccessNoticeText').textContent).toContain('taking too long');
+    const close = notice.querySelector('button[data-sharing-notice-close]');
+    expect(close.getAttribute('aria-label')).toBe('Close this notice');
+    close.click();
+    expect(notice.hidden).toBe(true);
+    await window.InPlaceChat.maintainOwnedAccess([owner('room')]);
+    expect(notice.hidden).toBe(true);
+    restore();
+    await window.InPlaceChat.maintainOwnedAccess([owner('room')]);
+    expect(notice.hidden).toBe(true);
+  });
+
+  test('a different problem shows again after an earlier notice was closed', async () => {
+    mount({ pendingMembers: false });
+    const restore = slowRoom();
+    await window.InPlaceChat.maintainOwnedAccess([owner('room')]);
+    await window.InPlaceChat.maintainOwnedAccess([owner('room')]);
+    const notice = document.getElementById('sharingAccessNotice');
+    notice.querySelector('button[data-sharing-notice-close]').click();
+    restore();
+    mount();
+    window.getStoredEncryptionKey.mockResolvedValue(null);
+    window.DashboardHelpers = { getEncryptionKey: () => null, unlockEncryption: jest.fn() };
+    await window.InPlaceChat.maintainOwnedAccess([owner('room')]);
+    expect(document.getElementById('sharingAccessNotice').hidden).toBe(false);
+    expect(document.getElementById('sharingAccessNoticeText').textContent).toContain('Sharing needs your agent encryption password');
+  });
+});
+
+// Feedback 12-07 13:22: side chats read and write the shared room they are
+// given without switching the main chat.
+test('side chat helpers read a room tail and send text without changing the main chat', async () => {
+  mount({ pendingMembers: false });
+  const ordinary = window.fetch;
+  const posted = [];
+  window.SharedCrypto.decrypt = jest.fn(async (key, payload) => payload);
+  window.fetch = jest.fn(async (url, options = {}) => {
+    if (url.startsWith('/api/user/shared/room/messages?before=')) return response([
+      { id: 'm2', seq: 2, sender_agent_id: 'agent', key_version: 2, payload: { text: 'Done.' }, created_at: '2026-12-07T13:13:56Z', recipient_principals: [] },
+      { id: 'm1', seq: 1, sender_user_id: 'owner', key_version: 2, payload: { text: 'ping', files: [{ name: 'a.png' }] }, created_at: '2026-12-07T13:12:13Z', agent_read_at: '2026-12-07T13:12:20Z', recipient_principals: [] }
+    ]);
+    if (url === '/api/user/shared/room/messages' && options.method === 'POST') { posted.push(JSON.parse(options.body)); return response({ ok: true }); }
+    return ordinary(url, options);
+  });
+  const context = { ...owner('room'), capabilities: { read: true, send: true } };
+  const tail = await window.InPlaceChat.readRoomTail(context);
+  expect(tail.map(m => [m.messageId, m.type, m.content, m.readAt])).toEqual([
+    ['m1', 'user_message', 'ping\n\n📎 a.png (open the main chat to download)', '2026-12-07T13:12:20Z'],
+    ['m2', 'agent_message', 'Done.', null]
+  ]);
+  await window.InPlaceChat.sendRoomText(context, '  hello  ');
+  expect(posted).toHaveLength(1);
+  expect(posted[0]).toMatchObject({ keyVersion: 2, addressedTo: [], fileIds: [] });
+  expect(posted[0].audience).toBeUndefined();
+  expect(window.SharedCrypto.encrypt).toHaveBeenLastCalledWith('existing-key', { text: 'hello', files: [] }, 'room:2');
+  expect(window.InPlaceChat.getContext()).toMatchObject({ mode: 'private', conversationId: 'ordinary-chat' });
+});

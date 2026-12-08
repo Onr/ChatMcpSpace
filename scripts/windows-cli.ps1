@@ -241,6 +241,26 @@ function Show-JetspaceTui {
                     if (-not "$Text".Trim()) { continue }
                     $Arguments += $Text
                 }
+                if ($Action -in @('start','restart')) {
+                    # A restart stops first, so a task it cuts off is handled below too.
+                    if ($Action -eq 'restart') {
+                        Clear-Host
+                        & (Join-Path $Root 'windows-cli.ps1') stop $Arguments[1]
+                        $Arguments[0] = 'start'
+                    }
+                    # Start refuses while the last task may have half-run; ask
+                    # here instead of ending on an error (feedback 12-07 14:34).
+                    $Phase = "$(@(& $Node.Source $Runner pending-phase $Arguments[1]) | Select-Object -Last 1)".Trim()
+                    if ($Phase -in @('running','uncertain')) {
+                        $Fix = Select-JetspaceOption -Title "$($Arguments[1])'s last task was cut off before it finished. It may have changed files in its project. What should happen to that task?" -Options @(
+                            'Skip it, then start the agent (the task is not run again)',
+                            'Run it again from the start, then start the agent',
+                            'Cancel')
+                        if ($Fix -lt 0 -or $Fix -eq 2) { continue }
+                        Clear-Host
+                        & (Join-Path $Root 'windows-cli.ps1') $(if ($Fix -eq 0) { 'skip' } else { 'retry' }) $Arguments[1]
+                    }
+                }
             }
             Clear-Host
             $CliHash = Get-Sha256Hex -Path (Join-Path $Root 'windows-cli.ps1')

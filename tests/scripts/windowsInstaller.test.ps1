@@ -433,6 +433,19 @@ try {
     function Test-JetspaceTerminal { return $false }
     Show-JetspaceTui 6>$null
     Assert-That (@(Get-Content -LiteralPath (Join-Path $Root 'calls.jsonl')).Count -eq 3) 'redirected input returns without reading keys or executing actions'
+    # A task cut off mid-run: Start and Restart ask skip/retry/cancel instead of failing.
+    function Test-JetspaceTerminal { return $true }
+    function menu-node {
+        $global:LASTEXITCODE = 0
+        if ($args -contains 'pending-phase') { return 'uncertain' }
+        "first-agent`tstopped`tC:\Project one"
+        "agent 'two'; literal`tstopped`tC:\Project two"
+    }
+    foreach ($Choice in @(1, 0, 0, 2, 1, 2, 2, 1, 1, -1)) { $script:Choices.Enqueue($Choice) }
+    Show-JetspaceTui 6>$null
+    $MenuCalls = @(Get-Content -LiteralPath (Join-Path $Root 'calls.jsonl') | ForEach-Object { $_ | ConvertFrom-Json } | Select-Object -Skip 3)
+    $Seen = @($MenuCalls | ForEach-Object { "$($_.Command) $($_.Name)" })
+    Assert-That (($Seen -join '|') -eq "skip first-agent|start first-agent|stop agent 'two'; literal|stop agent 'two'; literal|retry agent 'two'; literal|start agent 'two'; literal" -and $script:Choices.Count -eq 0) 'TUI start and restart resolve a cut-off task with skip or retry, and cancel starts nothing'
     # Execute the complete CLI with no command and replace only its terminal UI.
     $Menu = $Ast.Find({ param($Node) $Node -is [Management.Automation.Language.FunctionDefinitionAst] -and $Node.Name -eq 'Show-JetspaceTui' }, $true)
     $DefaultSource = $CliSource.Replace($Menu.Extent.Text, 'function Show-JetspaceTui { $script:MenuOpened = $true }')

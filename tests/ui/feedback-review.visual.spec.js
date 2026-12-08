@@ -5,7 +5,7 @@ const root = path.join(__dirname, '../..');
 const read = file => fs.readFileSync(path.join(root, file), 'utf8');
 const dashboard = read('public/js/dashboard.js');
 for (const width of [390, 1280]) {
-  test(`shared message identity and tap/keyboard visibility hints stay inside bubbles at ${width}px`, async ({ page }) => {
+  test(`shared message visibility sits on the sender row and its hint opens on screen at ${width}px`, async ({ page }) => {
     await page.setViewportSize({ width, height: 850 });
     await page.setContent(`<style>${read('public/css/tailwind.css')}\n${read('public/css/style.css')}\n${read('public/css/in-place-sharing.css')}</style><main id="conversationArea" style="padding:16px;max-width:720px;margin:auto"></main>`);
     await page.evaluate(() => {
@@ -22,16 +22,18 @@ for (const width of [390, 1280]) {
         { messageId: 'reply', type: 'agent_message', agentName: 'Project agent', sharedAudienceMode: 'selected', sharedAudienceLabel: 'Owner + Alex <guest>' }
       ]) document.getElementById('conversationArea').append(createMessageElement({ ...message, content: 'Here is the project update.' }));
     });
-    const bubble = page.locator('[data-message-id="you"] .message-bubble');
-    await expect(bubble).toContainText('You');
-    const summary = bubble.locator('summary');
+    // The tag shares the sender's name row (feedback 12-07) and stays on screen.
+    const row = page.locator('[data-message-id="you"] .message-sender-row');
+    await expect(row).toContainText('You');
+    const summary = row.locator('summary');
     await summary.click();
-    await expect(bubble.locator('.shared-message-visibility-hint')).toBeVisible();
+    await expect(row.locator('.shared-message-visibility-hint')).toBeVisible();
+    expect(await row.locator('.shared-message-visibility-hint').evaluate(el => { const r = el.getBoundingClientRect(); return r.left >= 0 && r.right <= innerWidth; })).toBe(true);
     await summary.focus(); await page.keyboard.press('Enter');
-    await expect(bubble.locator('.shared-message-visibility-hint')).toBeHidden();
+    await expect(row.locator('.shared-message-visibility-hint')).toBeHidden();
     expect(await page.locator('.shared-message-audience').evaluateAll(elements => elements.every(el => {
-      const parent = el.closest('.message-bubble').getBoundingClientRect(), rect = el.getBoundingClientRect();
-      return rect.left >= parent.left && rect.right <= parent.right;
+      const name = el.closest('.message-sender-row')?.querySelector('.all-chats-agent-label')?.getBoundingClientRect(), rect = el.getBoundingClientRect();
+      return name && Math.abs((rect.top + rect.bottom) / 2 - (name.top + name.bottom) / 2) < 8 && rect.left >= 0 && rect.right <= innerWidth;
     }))).toBe(true);
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
     await page.screenshot({ path: test.info().outputPath(`feedback-shared-bubbles-${width}.png`) });

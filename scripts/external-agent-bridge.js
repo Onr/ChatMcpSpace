@@ -749,6 +749,10 @@ class Bridge {
     }
   }
 
+  // The reply after the owner stopped a turn. Runners that can ask their AI
+  // for a short summary of the stopped work replace this.
+  async interruptedReply() { return INTERRUPTED_BY_OWNER_REPLY; }
+
   // Interrupt and send: the owner asked to stop the turn working on one inbox
   // message. Only that private turn is aborted, never the agent; the run then
   // ends with a short reply instead of an uncertain outcome. A request for any
@@ -977,7 +981,8 @@ class Bridge {
           } catch (error) {
             if (p.userInterrupted) {
               // Stopped on purpose: answer, acknowledge and take the next message.
-              p.output = INTERRUPTED_BY_OWNER_REPLY;
+              // A runner may add a short note on how far the turn got.
+              p.output = await this.interruptedReply(p, instruction, error).catch(() => INTERRUPTED_BY_OWNER_REPLY) || INTERRUPTED_BY_OWNER_REPLY;
               this.prepareReply(p);
               console.log('Turn stopped at the owner\'s request; taking the next message.');
             } else {

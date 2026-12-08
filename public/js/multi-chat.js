@@ -141,6 +141,8 @@
         }
     }
 
+    const TILE_DRAG_TYPE = 'application/x-chat-tile';
+
     function getContainer() {
         if (!container) {
             container = document.getElementById('multiChatContainer');
@@ -377,7 +379,10 @@
     function buildTile(agentId, agentName, metadata) {
         const panelEl = document.createElement('div');
         panelEl.className = 'chat-tile glass-panel';
-        panelEl.draggable = true;
+        // Feedback 12-08 13:19: a draggable tile made every press-and-drag
+        // move the chat, so message text could not be selected. Only the
+        // header moves the tile now (see the drag handlers below).
+        panelEl.draggable = false;
         panelEl.dataset.agentId = agentId;
 
         const initials = (agentName || '??').substring(0, 2).toUpperCase();
@@ -477,6 +482,7 @@
       <div class="chat-tile__messages" data-agent-id="${agentId}">
         <div class="chat-tile__loading">Loading…</div>
       </div>
+      <div class="chat-tile__status-line" role="status" aria-live="polite" hidden></div>
       <div class="chat-tile__input-area relative border-t border-white/10 px-3 py-3 bg-slate-900/40">
         <form class="chat-tile__form space-y-2">
             <!-- Image Preview Area -->
@@ -492,18 +498,18 @@
             </div>
             
             <div class="relative">
-                <textarea class="chat-tile__textarea w-full bg-white/5 border border-white/10 focus:border-emerald-400/70 focus:ring-0 text-xs text-slate-100 rounded-xl p-2.5 pr-16 placeholder:text-slate-500 transition resize-none" rows="1" placeholder="Message ${escapeHtml(agentName)}…"></textarea>
+                <textarea class="chat-tile__textarea w-full bg-white/5 border border-white/10 focus:border-emerald-400/70 focus:ring-0 text-sm text-slate-100 rounded-xl p-3 pr-24 placeholder:text-slate-500 transition resize-none" rows="3" placeholder="Message ${escapeHtml(agentName)}…"></textarea>
 
-                <label class="chat-tile__file-upload-label absolute right-9 bottom-2 w-6 h-6 flex items-center justify-center rounded-lg bg-white/10 hover:bg-sky-500/20 hover:text-sky-400 text-slate-400 cursor-pointer transition disabled:opacity-40 disabled:cursor-not-allowed" title="Attach files">
-                    <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <label class="chat-tile__file-upload-label absolute right-12 bottom-3 w-8 h-8 flex items-center justify-center rounded-lg bg-white/10 hover:bg-sky-500/20 hover:text-sky-400 text-slate-400 cursor-pointer transition disabled:opacity-40 disabled:cursor-not-allowed" title="Attach files">
+                    <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                         <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15.172 7l-6.586 6.586a2 2 0 102.828 2.828l6.414-6.586a4 4 0 00-5.656-5.656l-6.415 6.585a6 6 0 108.486 8.486L20.5 13" />
                     </svg>
                     <input type="file" class="chat-tile__file-input hidden" multiple />
                 </label>
 
                 <!-- Photo/Video Input Button -->
-                <label class="chat-tile__image-upload-label absolute right-2 bottom-2 w-6 h-6 flex items-center justify-center rounded-lg bg-white/10 hover:bg-emerald-500/20 hover:text-emerald-400 text-slate-400 cursor-pointer transition disabled:opacity-40 disabled:cursor-not-allowed" title="Attach photos or videos">
-                    <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <label class="chat-tile__image-upload-label absolute right-3 bottom-3 w-8 h-8 flex items-center justify-center rounded-lg bg-white/10 hover:bg-emerald-500/20 hover:text-emerald-400 text-slate-400 cursor-pointer transition disabled:opacity-40 disabled:cursor-not-allowed" title="Attach photos or videos">
+                    <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                         <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 16l4.586-4.586a2 2 0 012.828 0L16 16m-2-2l1.586-1.586a2 2 0 012.828 0L20 14m-6-6h.01M6 20h12a2 2 0 002-2V6a2 2 0 00-2-2H6a2 2 0 00-2 2v12a2 2 0 002 2z" />
                     </svg>
                     <input type="file" class="chat-tile__image-input hidden" accept="image/*,video/*" multiple />
@@ -618,15 +624,20 @@
                         </div>
                     </div>
                 
-                    <!-- Stop Button -->
-                    <button type="button" class="chat-tile__stop-btn w-8 h-8 rounded-full bg-red-500/20 border border-red-500/40 text-red-400 hover:bg-red-500/30 transition flex items-center justify-center shrink-0" title="Stop Agent">
-                        <svg class="w-4 h-4" fill="currentColor" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2" /></svg>
+                    <!-- Stop and Send look the same as in the main chat. -->
+                    <button type="button" class="chat-tile__stop-btn px-3 py-2 rounded-full bg-red-500/20 border border-red-500/40 text-red-400 text-xs font-semibold tracking-wide hover:bg-red-500/30 transition flex items-center gap-1.5 shrink-0" title="Stop Agent">
+                        <svg class="w-3.5 h-3.5" fill="currentColor" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2" /></svg>
+                        <span class="chat-tile__btn-label">Stop</span>
                     </button>
-                    <!-- Send Button -->
-                    <button type="submit" class="chat-tile__send-btn w-8 h-8 rounded-full bg-emerald-400 text-slate-950 hover:bg-emerald-300 transition flex items-center justify-center shadow-lg shadow-emerald-500/30 shrink-0" title="Send (Ctrl+Enter)">
-                        <svg class="w-4 h-4 ml-[-2px] mt-[1px]" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 19l9 2-9-18-9 18 9-2zm0 0v-8" />
+                    <button type="submit" class="chat-tile__send-btn px-4 py-2 rounded-full bg-emerald-400 text-slate-950 font-semibold text-xs tracking-wide uppercase shadow-lg shadow-emerald-500/30 hover:bg-emerald-300 transition gap-1.5 shrink-0" title="Send (Ctrl+Enter)" aria-label="Send message">
+                        <svg class="send-spaceship-icon" viewBox="0 0 24 24" aria-hidden="true">
+                            <path class="send-spaceship-flame" d="M4.2 16.2 1.7 21l4.8-2.5" />
+                            <path d="M6.5 17.5 10.3 21l1.7-5.1" />
+                            <path d="M6.5 17.5 3 13.7l5.1-1.7" />
+                            <path d="M8.1 12c3.5-5.2 7.9-8.1 13.4-9.2-.9 5.5-4 9.9-9.2 13.4L8.1 12Z" />
+                            <circle cx="15.7" cy="8.3" r="1.6" />
                         </svg>
+                        <span class="chat-tile__btn-label">Send</span>
                     </button>
                 </div>
             </div>
@@ -1033,14 +1044,50 @@
         // Auto-grow textarea
         textarea.addEventListener('input', () => {
             textarea.style.height = 'auto';
-            textarea.style.height = Math.min(textarea.scrollHeight, 80) + 'px';
+            textarea.style.height = Math.max(Math.min(textarea.scrollHeight, 160), 84) + 'px';
         });
 
         // Wire Stop Button
         const stopBtn = panelEl.querySelector('.chat-tile__stop-btn');
         if (stopBtn) {
+            const stopIdleHtml = stopBtn.innerHTML;
             stopBtn.addEventListener('click', async () => {
                 if (stopBtn.disabled) return;
+                // Same as the main chat: stop the task in progress when the
+                // runner can, otherwise confirm before shutting the agent down.
+                const tile = openPanels.get(agentId);
+                const info = tile?.agentInfo;
+                const area = getTileMessagesEl(agentId);
+                const inProgress = !tile?.sharedContext && info?.isWorking === true
+                    ? area?.querySelector('[data-message-type="user_message"]:not([data-read="true"])')?.dataset.tileMsgId : null;
+                if (info?.supportsInterrupt === true && inProgress && !String(inProgress).startsWith('opt-')) {
+                    stopBtn.disabled = true;
+                    try {
+                        const res = await csrfFetch(`/api/user/agents/${agentId}/interrupt`, {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': window.csrfToken },
+                            credentials: 'same-origin',
+                            body: JSON.stringify({ messageId: inProgress })
+                        });
+                        const data = await res.json().catch(() => ({}));
+                        if (res.ok) {
+                            tile.stoppingId = inProgress;
+                            updateTileStatusLine(tile, agentId, info);
+                        } else if (data?.error?.code !== 'TURN_ALREADY_FINISHED' && window.showError) {
+                            window.showError(`The task could not be stopped: ${data?.error?.message || `HTTP ${res.status}`}`);
+                        }
+                    } catch (err) {
+                        if (window.showError) window.showError(`The task could not be stopped: ${err.message || 'network error'}`);
+                    } finally {
+                        stopBtn.disabled = false;
+                    }
+                    return;
+                }
+                const name = tile?.agentName || 'This agent';
+                const note = info?.isWorking === true
+                    ? `${name} cannot stop just this task${tile?.sharedContext ? ' in a shared chat' : info?.supportsInterrupt === true ? ', because it is not working on one of your messages' : ' until it is updated'}. Stop shuts it down: it takes no new messages until it is started again on its computer. Shut it down?`
+                    : `${name} is not working on a task. Stop shuts it down: it takes no new messages until it is started again on its computer. Shut it down?`;
+                if (typeof window.confirm === 'function' && !window.confirm(note)) return;
                 try {
                     stopBtn.disabled = true;
                     stopBtn.innerHTML = '<span class="animate-spin inline-block w-4 h-4 border-2 border-red-400 border-t-transparent rounded-full"></span>';
@@ -1055,12 +1102,12 @@
                     // Show success state briefly
                     stopBtn.innerHTML = '<svg class="w-5 h-5 text-red-500" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 13l4 4L19 7" /></svg>';
                     setTimeout(() => {
-                        stopBtn.innerHTML = '<svg class="w-4 h-4" fill="currentColor" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2" /></svg>';
+                        stopBtn.innerHTML = stopIdleHtml;
                         stopBtn.disabled = false;
                     }, 2000);
                 } catch (err) {
                     console.error('[MultiChat] Stop agent error:', err);
-                    stopBtn.innerHTML = '<svg class="w-4 h-4 text-red-500" fill="currentColor" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2" /></svg>';
+                    stopBtn.innerHTML = stopIdleHtml;
                     stopBtn.disabled = false;
                 }
             });
@@ -1346,14 +1393,21 @@
         }
 
         // ─── Drag and Drop Reordering ──────────────────────────────────────────
+        // The header is the handle. Pressing anywhere else selects text as in
+        // the main chat. Buttons in the header still click, not drag.
+        const dragHandle = panelEl.querySelector('.chat-tile__header');
+        if (dragHandle) dragHandle.title = 'Drag to move this chat';
+        panelEl.addEventListener('pointerdown', (e) => {
+            const target = e.target instanceof Element ? e.target : e.target?.parentElement;
+            panelEl.draggable = Boolean(target?.closest('.chat-tile__header'))
+                && !target.closest('button, a, input, textarea, select, [role="button"]');
+        }, true);
         panelEl.addEventListener('dragstart', (e) => {
-            // Only allow dragging the tile itself, not the textarea
-            if (e.target.tagName.toLowerCase() === 'textarea' || e.target.tagName.toLowerCase() === 'input') {
-                e.preventDefault();
-                return;
-            }
+            // Text dragged out of a message is a normal text drag, not a move.
+            if (e.target !== panelEl || !panelEl.draggable) return;
+            panelEl.classList.add('chat-tile--dragging');
             e.dataTransfer.effectAllowed = 'move';
-            e.dataTransfer.setData('text/plain', agentId);
+            e.dataTransfer.setData(TILE_DRAG_TYPE, agentId);
             panelEl.classList.add('opacity-50', 'ring-2', 'ring-emerald-400');
             // Give DOM time to take snapshot before hiding/fading visually
             setTimeout(() => {
@@ -1361,15 +1415,17 @@
             }, 0);
         });
 
-        panelEl.addEventListener('dragend', () => {
-            panelEl.classList.remove('opacity-50', 'ring-2', 'ring-emerald-400');
+        panelEl.addEventListener('dragend', (e) => {
+            if (e.target !== panelEl) return;
+            panelEl.draggable = false;
+            panelEl.classList.remove('chat-tile--dragging', 'opacity-50', 'ring-2', 'ring-emerald-400');
             panelEl.style.opacity = '';
             removeDropIndicator();
             stopEdgeScroll();
         });
 
         panelEl.addEventListener('dragover', (e) => {
-            if (e.dataTransfer.types.includes('text/plain')) {
+            if (e.dataTransfer.types.includes(TILE_DRAG_TYPE)) {
                 e.preventDefault();
                 e.dataTransfer.dropEffect = 'move';
 
@@ -1419,11 +1475,13 @@
         });
 
         panelEl.addEventListener('drop', (e) => {
+            // Dropped text or files are not a chat being moved.
+            if (!e.dataTransfer.types.includes(TILE_DRAG_TYPE)) return;
             e.preventDefault();
             removeDropIndicator();
             stopEdgeScroll();
 
-            const draggedAgentId = e.dataTransfer.getData('text/plain');
+            const draggedAgentId = e.dataTransfer.getData(TILE_DRAG_TYPE);
             if (!draggedAgentId || draggedAgentId === agentId) return;
 
             const draggedTile = openPanels.get(draggedAgentId);
@@ -1689,23 +1747,96 @@
             updateInteractiveHistory: syncInteractiveHistory,
             getCurrentRunOverrides,
             agentName,
-            metadata
+            metadata,
+            isMcpTile
         };
     }
 
     // ─── Message loading & rendering ─────────────────────────────────────────
 
+    // Feedback 12-07 13:22: an agent whose own chat is shared in place keeps
+    // its conversation in the shared room. Its side chat shows that room, the
+    // same messages as the main chat, instead of the old private channel.
+    let threadContexts = [];
+    function sharedContextFor(agentId) {
+        return threadContexts.find(context => context && context.agentId === agentId && context.role === 'owner'
+            && context.mode === 'shared' && context.capabilities?.read !== false) || null;
+    }
+    function applyTileMode(tile, context) {
+        tile.sharedContext = context;
+        tile.panelEl.classList.toggle('chat-tile--shared-room', Boolean(context));
+        const textarea = tile.panelEl.querySelector('.chat-tile__textarea');
+        if (textarea) textarea.placeholder = context ? 'Message everyone in this shared chat…' : `Message ${tile.agentName || 'agent'}…`;
+        tile.panelEl.querySelectorAll('.chat-tile__file-upload-label, .chat-tile__image-upload-label').forEach(label => { label.style.display = context ? 'none' : ''; });
+        let note = tile.panelEl.querySelector('.chat-tile__shared-note');
+        if (context && !note) {
+            note = document.createElement('div');
+            note.className = 'chat-tile__shared-note';
+            note.textContent = 'Shared chat · same messages as the main chat. Files and Only agent are in the main chat.';
+            tile.panelEl.querySelector('.chat-tile__messages')?.before(note);
+        } else if (!context && note) note.remove();
+    }
+    function updateContexts(list) {
+        threadContexts = Array.isArray(list) ? list : [];
+        for (const [agentId, tile] of openPanels) {
+            if (!tile || tile.isMcpTile) continue;
+            const context = sharedContextFor(agentId);
+            const before = tile.sharedContext?.conversationId || null;
+            if ((context?.conversationId || null) === before) { if (context) tile.sharedContext = context; continue; }
+            applyTileMode(tile, context);
+            tile.cache = [];
+            void loadTileMessages(agentId);
+        }
+    }
+    async function readSharedTile(agentId, tile) {
+        const messages = await window.InPlaceChat.readRoomTail(tile.sharedContext, { limit: 40 });
+        if (openPanels.get(agentId) !== tile || !tile.sharedContext) return;
+        const msgArea = getTileMessagesEl(agentId);
+        const known = new Set(tile.cache.map(m => m.messageId));
+        const fresh = messages.filter(m => !known.has(m.messageId));
+        // Read receipts of messages already shown (for Queued and ✓✓).
+        for (const message of messages) {
+            if (!known.has(message.messageId) || message.type !== 'user_message') continue;
+            const cached = tile.cache.find(m => m.messageId === message.messageId);
+            if (cached && Boolean(cached.readAt) !== Boolean(message.readAt)) {
+                cached.readAt = message.readAt; cached.deliveryState = message.deliveryState;
+                const el = msgArea?.querySelector(`[data-tile-msg-id="${message.messageId}"]`);
+                if (el && window.DashboardHelpers?.applyUserMessageDeliveryState) window.DashboardHelpers.applyUserMessageDeliveryState(el, message);
+                else if (el && message.readAt) el.dataset.read = 'true';
+            }
+        }
+        if (!tile.cache.length) {
+            tile.cache = messages;
+            await renderTileMessages(agentId, messages, false);
+        } else if (fresh.length) {
+            tile.cache.push(...fresh);
+            await renderTileMessages(agentId, fresh, true);
+        }
+    }
+
     async function loadTileMessages(agentId) {
         const tile = openPanels.get(agentId);
         if (!tile) return;
+        if (!tile.isMcpTile && tile.sharedContext === undefined) applyTileMode(tile, sharedContextFor(agentId));
+        if (tile.sharedContext && window.InPlaceChat?.readRoomTail) {
+            try { tile.cache = []; await readSharedTile(agentId, tile); }
+            catch (err) {
+                console.error('[MultiChat] Failed to load shared chat for', agentId, err);
+                const msgArea = getTileMessagesEl(agentId);
+                if (msgArea) msgArea.innerHTML = `<div class="chat-tile__error">${escapeHtml(err.message || 'Failed to load the shared chat')}</div>`;
+            }
+            return;
+        }
 
         try {
             const res = await fetch(`/api/user/messages/${agentId}?limit=50`);
+            if (tile.sharedContext) return; // Switched to the shared chat while loading.
             if (!res.ok) {
                 const errorData = await window.DashboardHelpers?.readErrorPayload?.(res);
                 throw window.DashboardHelpers?.buildRequestError?.(res, errorData, { fallbackMessage: 'Failed to load side chat messages' }) || new Error(String(res.status));
             }
             const data = await res.json();
+            if (tile.sharedContext) return;
             tile.serverPollDelayMs = window.DashboardHelpers?.getServerPollDelayMs?.(res, data, POLL_INTERVAL_MS) || tile.serverPollDelayMs;
             tile.cache = data.messages || [];
             tile.hasMore = data.hasMore === true;
@@ -1755,11 +1886,17 @@
         }
         tile.lastMessagePollAt = now;
 
+        if (tile.sharedContext && window.InPlaceChat?.readRoomTail) {
+            try { await readSharedTile(agentId, tile); } catch (_) { /* Retried on the next poll. */ }
+            return;
+        }
+
         try {
             let url = `/api/user/messages/${agentId}`;
             if (tile.lastCursor) url += `?cursor=${encodeURIComponent(tile.lastCursor)}`;
 
             const res = await fetch(url);
+            if (tile.sharedContext) return;
             if (!res.ok) {
                 const errorData = await window.DashboardHelpers?.readErrorPayload?.(res);
                 const requestError = window.DashboardHelpers?.buildRequestError?.(res, errorData, { fallbackMessage: 'Failed to poll side chat messages' });
@@ -1772,6 +1909,7 @@
                 return;
             }
             const data = await res.json();
+            if (tile.sharedContext) return;
             const msgArea = getTileMessagesEl(agentId);
             const pending = msgArea?.querySelectorAll('[data-locked-peer-message]');
             if (pending?.length) {
@@ -1815,6 +1953,8 @@
             return;
         }
         tile.lastReadStatusPollAt = now;
+        // Shared rooms carry their read receipts in the message poll.
+        if (tile.sharedContext) return;
 
         const msgArea = getTileMessagesEl(agentId);
         if (!msgArea) return;
@@ -2009,6 +2149,8 @@
           </div>`;
 
         if (isUser) {
+            wrapper.dataset.messageType = 'user_message';
+            if (message.readAt) wrapper.dataset.read = 'true';
             wrapper.innerHTML = `
         <div class="chat-tile__msg chat-tile__msg--user">
           <div class="chat-tile__bubble chat-tile__bubble--user${hiddenClass}">
@@ -2214,6 +2356,9 @@
             utilities.appendChild(copyButton);
         }
 
+        // Deleting or hiding a shared-room message is done in the main chat.
+        if (message.sharedConversationId) return;
+
         // ── Delete button ──
         const deleteButton = document.createElement('button');
         deleteButton.type = 'button';
@@ -2387,6 +2532,23 @@
         const tile = openPanels.get(agentId);
         if (!tile) return false;
 
+        if (tile.sharedContext && window.InPlaceChat?.sendRoomText) {
+            if ((attachmentIds && attachmentIds.length) || (pendingImages && pendingImages.length)) {
+                if (window.showError) window.showError('Send files to a shared chat from the main chat.');
+                return false;
+            }
+            try {
+                await window.InPlaceChat.sendRoomText(tile.sharedContext, text);
+                tile.lastMessagePollAt = 0;
+                await readSharedTile(agentId, tile);
+                return true;
+            } catch (err) {
+                console.error('[MultiChat] Shared send error:', err);
+                if (window.showError) window.showError(err.message || 'Failed to send message.');
+                return false;
+            }
+        }
+
         let contentToSend = text || null;
         let isEncrypted = false;
         const encryptionKey = window.DashboardHelpers?.getEncryptionKey?.();
@@ -2523,6 +2685,30 @@
         requestAnimationFrame(syncTileSizing);
     }
 
+    // Feedback 12-08 11:40: typing in a chat that was partly scrolled out of
+    // the row made the browser scroll to keep the cursor in view, and the
+    // row's scroll snap pulled it straight back, once per letter. Before
+    // typing, bring that whole chat into view at the spot the snap rests on.
+    function revealTileForTyping(event) {
+        const field = event.target;
+        if (!(field instanceof Element) || !field.matches('textarea, input:not([type]), input[type="text"], [contenteditable="true"]')) return;
+        const c = getContainer();
+        if (!c || !c.contains(field) || c.scrollWidth <= c.clientWidth + 1) return;
+        const tile = field.closest('.chat-tile');
+        if (!tile || tile.parentElement !== c) return;
+        const box = c.getBoundingClientRect();
+        const rect = tile.getBoundingClientRect();
+        const left = box.left + c.clientLeft;
+        if (rect.left >= left - 1 && rect.right <= left + c.clientWidth + 1) return;
+        const start = rect.left - left + c.scrollLeft;
+        const target = rect.width <= c.clientWidth
+            ? start + rect.width / 2 - c.clientWidth / 2
+            : start - (parseFloat(getComputedStyle(c).paddingLeft) || 0);
+        c.scrollLeft = Math.max(0, Math.min(c.scrollWidth - c.clientWidth, Math.round(target)));
+    }
+    document.addEventListener('focusin', revealTileForTyping, true);
+    document.addEventListener('input', revealTileForTyping, true);
+
     // Re-check widths on resize; keep all open panels.
     window.addEventListener('resize', () => {
         updateContainerVisibility();
@@ -2617,6 +2803,7 @@
         const agentMap = new Map(agents.map(a => [a.agentId, a]));
         for (const [agentId, tile] of openPanels) {
             const agent = agentMap.get(agentId);
+            tile.agentInfo = agent || null;
             const indicator = tile.panelEl.querySelector('.chat-tile__working-indicator');
             if (!indicator) continue;
             if (agent && agent.isWorking === true) {
@@ -2628,7 +2815,49 @@
             } else {
                 indicator.style.display = 'none';
             }
+            updateTileStatusLine(tile, agentId, agent);
         }
+    }
+
+    // Feedback 12-07 12:52: a side chat gave no sign that the agent was busy
+    // with an earlier message, or that it was not running at all. The line
+    // under the messages says which, and waiting messages are marked Queued.
+    const TILE_OFFLINE_AFTER_MS = 3 * 60 * 1000;
+    function updateTileStatusLine(tile, agentId, agent) {
+        const line = tile.panelEl.querySelector('.chat-tile__status-line');
+        const area = getTileMessagesEl(agentId);
+        const working = Boolean(agent && agent.isWorking === true);
+        // Shared rooms take waiting messages in batches, so "Queued" would be
+        // a guess there; the main chat leaves it off for shared chats too.
+        const shared = Boolean(tile.sharedContext);
+        if (area) area.dataset.agentWorking = working && !shared ? 'true' : 'false';
+        if (!line) return;
+        const unread = area ? area.querySelectorAll('[data-message-type="user_message"]:not([data-read="true"])').length : 0;
+        const lastSeen = agent?.lastSeenAt ? new Date(agent.lastSeenAt).getTime() : NaN;
+        const offline = Boolean(agent) && !working && (!Number.isFinite(lastSeen) || Date.now() - lastSeen > TILE_OFFLINE_AFTER_MS);
+        const fmt = window.DashboardHelpers?.formatRelativeTime;
+        let text = '';
+        let tone = '';
+        const stopping = tile.stoppingId && area?.querySelector(`[data-tile-msg-id="${tile.stoppingId}"]:not([data-read="true"])`);
+        if (!stopping) tile.stoppingId = null;
+        if (working && stopping) {
+            tone = 'working';
+            text = 'Stopping the current task. The agent then says what it had done and takes the next message.';
+        } else if (working) {
+            tone = 'working';
+            text = shared ? 'Working…' : unread > 1
+                ? `Working on an earlier message. ${unread - 1} waiting ${unread - 1 === 1 ? 'message runs' : 'messages run'} after it.`
+                : 'Working on your message…';
+        } else if (offline && unread > 0) {
+            tone = 'offline';
+            text = `Not running${Number.isFinite(lastSeen) && fmt ? `, last check-in ${fmt(new Date(lastSeen).toISOString())}` : ''}. Your message waits until the agent is started again.`;
+        }
+        const stick = area ? isScrolledToBottom(area) : false;
+        line.hidden = !text;
+        line.textContent = text;
+        line.dataset.tone = tone;
+        // The line takes room from the messages; keep the newest one in view.
+        if (stick && area) area.scrollTop = area.scrollHeight;
     }
 
     async function refreshAllPanels() {
@@ -2649,6 +2878,7 @@
         isOpen,
         getOpenPanelCount: () => openPanels.size,
         syncWorkingStatus,
+        updateContexts,
         refreshAllPanels,
         saveChatTileOrder
     };

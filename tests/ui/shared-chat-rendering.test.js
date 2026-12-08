@@ -27,12 +27,38 @@ test('one ordinary chat renders guest identity and owner, selected and everyone 
   expect(document.querySelector('.shared-message-audience--selected').textContent).toBe('Visible to Owner + <img src=x onerror=alert(1)>');
   expect(document.querySelector('img')).toBeNull();
   expect(document.querySelectorAll('.shared-message-audience svg[aria-hidden="true"]')).toHaveLength(5);
-  expect(document.querySelector('[data-message-id="guest"] .message-bubble').textContent).toContain('Guest · Ari');
-  expect(document.querySelectorAll('.message-bubble .shared-message-audience')).toHaveLength(5);
+  // Feedback 12-07: the tag sits on the sender's name row, not a row of its own.
+  const guestRow = document.querySelector('[data-message-id="guest"] .message-sender-row--user');
+  expect(guestRow.textContent).toContain('Guest · Ari');
+  expect(guestRow.querySelector('.shared-message-audience--all')).not.toBeNull();
+  expect(document.querySelector('[data-message-id="guest"] .message-bubble .shared-message-audience')).toBeNull();
+  expect(document.querySelectorAll('.message-bubble .shared-message-audience')).toHaveLength(4);
   const visibility = document.querySelector('[data-message-id="guest"] details');
   visibility.querySelector('summary').click();
   expect(visibility.open).toBe(true);
   expect(visibility.textContent).toContain('Everyone with access to this conversation');
+});
+
+test('a named agent reply shows its visibility on the name row, and a shared page gets a wide bubble', () => {
+  document.body.innerHTML = '<div id="conversationArea"></div>';
+  const escapeHtml = text => { const div = document.createElement('div'); div.textContent = text; return div.innerHTML; };
+  const rendered = [];
+  const sandbox = { document, escapeHtml, renderMessageMarkdown: escapeHtml,
+    window: { RichRendering: { detectRichContent: text => (text.startsWith('{') ? { type: 'rich_html', html: '<p>x</p>', title: 'Chart' } : null),
+      renderRichContent: data => { rendered.push(data); const el = document.createElement('div'); el.className = 'rich-content-wrapper'; return el; } } },
+    formatTimestamp: () => '12:00', buildUserMessageReadIndicator: () => '', parseNewsMessage: () => null,
+    selectedAgentType: 'standard', attachMessageTtsButton: () => {}, attachMessageInfoButton: () => {}, attachRunCommandTimestamp: () => {} };
+  vm.runInNewContext(dashboard.slice(dashboard.indexOf('function renderSharedRichContent('), dashboard.indexOf('function attachRunCommandTimestamp(')), sandbox);
+  const area = document.getElementById('conversationArea');
+  area.appendChild(sandbox.createMessageElement({ messageId: 'text', type: 'agent_message', agentName: 'peer-notes-d', sharedAudienceLabel: 'Owner only', content: 'Done.' }));
+  area.appendChild(sandbox.createMessageElement({ messageId: 'page', type: 'agent_message', agentName: 'peer-notes-d', sharedAudienceLabel: 'Everyone', sharedAudienceMode: 'all', sharedConversationId: 'room', content: '{"type":"rich_html"}' }));
+  const row = document.querySelector('[data-message-id="text"] .message-sender-row');
+  expect(row.textContent).toContain('peer-notes-d');
+  expect(row.querySelector('.shared-message-audience--owner')).not.toBeNull();
+  expect(document.querySelector('[data-message-id="text"] .message-bubble .shared-message-audience')).toBeNull();
+  expect(document.querySelector('[data-message-id="text"] .message-bubble').classList.contains('message-bubble--rich')).toBe(false);
+  expect(document.querySelector('[data-message-id="page"] .message-bubble').classList.contains('message-bubble--rich')).toBe(true);
+  expect(rendered).toHaveLength(1);
 });
 
 test('an ordinary chat times out even if its response body stalls, then permits a fresh request', async () => {

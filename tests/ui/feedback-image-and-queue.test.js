@@ -194,3 +194,43 @@ describe('queued messages while the agent works', () => {
     expect(Boolean(dialog.querySelector('[data-agent-busy-note]'))).toBe(working);
   });
 });
+
+// Feedback 12-07 13:54: sending feedback from a page left open a long time
+// failed with 403 "Invalid CSRF token" and the text was not saved.
+describe('feedback with an old security token', () => {
+  test('gets a fresh token and sends once more', async () => {
+    const panel = layout.match(/<div id="feedbackPanel"[\s\S]*?<!-- Success State -->/)[0] + '</div>';
+    document.body.innerHTML = `<button id="feedbackTriggerBtn"></button>${panel}`;
+    document.getElementById('feedbackPanel').classList.add('is-open');
+    const listeners = {};
+    const win = { location: { href: 'https://fixture.example' }, csrfToken: 'old' };
+    const sentTokens = [];
+    const fetch = jest.fn(async (url, options = {}) => {
+      if (url === '/csrf-token') return { ok: true, json: async () => ({ csrfToken: 'fresh' }) };
+      sentTokens.push(options.headers['X-CSRF-Token']);
+      if (options.headers['X-CSRF-Token'] === 'old') {
+        const body = { error: { code: 'CSRF_TOKEN_INVALID', message: 'Invalid CSRF token' } };
+        return { ok: false, status: 403, json: async () => body, clone: () => ({ json: async () => body }) };
+      }
+      return { ok: true, status: 201, json: async () => ({}) };
+    });
+    const doc = {
+      getElementById: (id) => document.getElementById(id),
+      addEventListener: (name, fn) => { listeners[name] = fn; },
+      querySelector: (sel) => document.querySelector(sel),
+      get activeElement() { return document.activeElement; }
+    };
+    vm.runInNewContext(feedbackJs, {
+      document: doc, localStorage, console, fetch, FormData, File, URL, setTimeout, clearTimeout, window: win
+    });
+    listeners.DOMContentLoaded();
+    const textarea = document.getElementById('feedbackTextarea');
+    textarea.value = 'the notice is stuck';
+    textarea.dispatchEvent(new Event('input', { bubbles: true }));
+    document.getElementById('feedbackSendBtn').click();
+    for (let i = 0; i < 10; i++) await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(sentTokens).toEqual(['old', 'fresh']);
+    expect(win.csrfToken).toBe('fresh');
+    expect(document.querySelector('.feedback-panel-hint').textContent).not.toMatch(/Invalid CSRF token/);
+  });
+});

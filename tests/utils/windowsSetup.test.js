@@ -218,6 +218,58 @@ test('native agents learn how to create an agent in private chats, and in shared
   expect(sharedPrompt).toContain('never for anyone but the owner');
 });
 
+// Feedback 12-07 12:33: PC agents were never told about the Agent Space panel.
+test('native agents learn how to publish a page to Agent Space in private and shared chats', async () => {
+  const fixture = path.join(temporary, 'echo-prompt-space.js');
+  fs.writeFileSync(fixture, `const fs=require('fs'); const args=process.argv.slice(2); let prompt=''; process.stdin.setEncoding('utf8'); process.stdin.on('data', x=>prompt+=x); process.stdin.on('end',()=>fs.writeFileSync(args[args.indexOf('--output-last-message')+1], prompt));`);
+  const state = { native: { current: { model_provider: 'codex', sandbox_mode: 'read-only' }, providers: ['codex'], allowEdits: false, directory: temporary, project: temporary } };
+  const options = { resolve: () => ({ command: process.execPath, prefix: [fixture] }) };
+  const privatePrompt = await invokeProvider(state, [{ role: 'user', content: 'chart it' }], new AbortController().signal, options);
+  expect(privatePrompt).toContain('Agent Space');
+  expect(privatePrompt).toContain('{"type":"rich_html","title":"SHORT TITLE"');
+  expect(privatePrompt).toContain('make your entire reply this one JSON object and nothing else');
+  expect(privatePrompt).toContain('under 50 KB');
+  const sharedPrompt = await invokeProvider(state, [{ role: 'user', content: 'chart it' }], new AbortController().signal, { ...options, shared: true });
+  expect(sharedPrompt).toContain('set the reply text to this one JSON object, written as a string');
+  // The example the agent copies must be something the website accepts.
+  const example = privatePrompt.match(/\{"type":"rich_html"[^}]*\}/)[0];
+  const sandbox = { window: {}, console };
+  require('vm').runInNewContext(fs.readFileSync(path.join(__dirname, '../../public/js/rich-rendering.js'), 'utf8'), sandbox);
+  expect(sandbox.window.RichRendering.detectRichContent(example)).toMatchObject({ type: 'rich_html', title: 'SHORT TITLE' });
+});
+
+// Feedback 12-07 12:30: Stop ends the turn, then a short read-only run says how far it got.
+test('a stopped turn gets a read-only summary run with the request and the run log', async () => {
+  const { stoppedSummaryPrompt, stoppedReply } = require('../../scripts/windows-agent-runner');
+  const prompt = stoppedSummaryPrompt('Fit a step function at each border', 'edited fit.py\nran tests');
+  expect(prompt).toContain('Do not continue the task, run commands, use tools or change files');
+  expect(prompt).toContain('Fit a step function at each border');
+  expect(prompt).toContain('edited fit.py');
+  expect(stoppedSummaryPrompt('x', '')).toContain('(nothing was printed)');
+  expect(stoppedReply('I had written fit.py; plots were left.')).toBe("Stopped at your request. I had written fit.py; plots were left.\n\nAnything already changed stays as it is. I'm ready for your next message.");
+  expect(() => stoppedReply('  ')).toThrow();
+
+  const fixture = path.join(temporary, 'echo-stop.js');
+  fs.writeFileSync(fixture, `const fs=require('fs'); const args=process.argv.slice(2); let prompt=''; process.stdin.setEncoding('utf8'); process.stdin.on('data', x=>prompt+=x); process.stdin.on('end',()=>fs.writeFileSync(args[args.indexOf('--output-last-message')+1], JSON.stringify({ args, prompt })));`);
+  const state = { agentName: 'Helper', native: { current: { model_provider: 'codex', sandbox_mode: 'workspace-write', approval_mode: 'full-auto' }, providers: ['codex'], allowEdits: true, directory: temporary, project: temporary } };
+  const options = { resolve: () => ({ command: process.execPath, prefix: [fixture] }) };
+  const seen = JSON.parse(await invokeProvider(state, [{ role: 'user', content: 'summary please' }], new AbortController().signal,
+    { ...options, config: { model_provider: 'codex', sandbox_mode: 'read-only', approval_mode: 'suggest' }, suffix: '' }));
+  expect(seen.args.join(' ')).toContain('read-only');
+  expect(seen.prompt).not.toContain('JETSPACE_CREATE_AGENT');
+});
+
+// Feedback 12-07 14:34: the restart error names this agent's skip and retry commands.
+test('an agent stopped mid-task says how to skip or retry its last task', () => {
+  const { interruptedTaskNote } = require('../../scripts/windows-agent-runner');
+  const note = interruptedTaskNote({ agentName: 'a2-project', native: { project: 'C:\\Projects\\A2' } });
+  expect(note).toContain("a2-project's last task was cut off");
+  expect(note).toContain('C:\\Projects\\A2');
+  expect(note).toContain('jetspace skip "a2-project"');
+  expect(note).toContain('jetspace retry "a2-project"');
+  expect(note).toContain('Start and Restart ask you which');
+});
+
 describe('agent creation from a native Windows agent', () => {
   const key = crypto.randomBytes(32).toString('base64');
   function parentState(overrides = {}) {
@@ -304,7 +356,7 @@ describe('agent creation from a native Windows agent', () => {
     const { state } = parentState();
     const owner = applyAgentRequests(state, reply, 1000);
     const project = fs.realpathSync(path.join(state.native.project, 'sub'));
-    expect(owner).toBe(`Sure.\n\nTo create agent "Helper" on this computer, working in ${project} with this agent's settings, reply exactly: create agent Helper\nAny other reply cancels it. The offer expires in 30 minutes.`);
+    expect(owner).toBe(`Sure.\n\nTo create agent "Helper" on this computer, working in ${project} with this agent's settings, reply exactly:\n\n\`create agent Helper\`\n\nAny other reply cancels it. The offer expires in 30 minutes.`);
     expect(state.native.pendingCreate).toEqual({ name: 'Helper', folder: 'sub', project, at: 1000 });
     for (const pending of [{ kind: 'direct', message: {} }, { kind: 'user', peerResult: true, message: {} }, { kind: 'user', message: { shared: true } }, null]) {
       const other = { ...state, pending, native: { ...state.native, pendingCreate: undefined } };
@@ -367,7 +419,7 @@ describe('agent creation from a native Windows agent', () => {
     const bridge = { decode: () => 'make me a helper agent', fetch: null };
     sharedRuntime(state, bridge, sharing, { invoke, fetchImpl: async () => { throw new Error('offline'); } });
     const proposal = await options.invoke({ runConfig: {} }, [], 'private', new AbortController().signal);
-    expect(proposal).toContain('reply exactly: create agent Helper');
+    expect(proposal).toContain('reply exactly:\n\n`create agent Helper`');
     expect(state.native.pendingCreate.name).toBe('Helper');
     expect(invoke).toHaveBeenCalledTimes(1);
     bridge.decode = () => 'create agent Helper';
@@ -394,12 +446,12 @@ describe('agent creation from a native Windows agent', () => {
       const out = JSON.parse(applySharedAgentRequests(state, jsonReply(`Sure, I can do that.${marker}`), turnOf([item('m1', 'spawn an agent for ultrasound')]), 1000));
       expect(out.replies[0].audience).toEqual({ mode: 'all' });
       expect(out.replies[0].text).toContain('Sure, I can do that.\n\nTo create agent "Helper"');
-      expect(out.replies[0].text).toContain('the owner should reply exactly: create agent Helper');
+      expect(out.replies[0].text).toContain('the owner should reply exactly:\n\n`create agent Helper`');
       expect(out.replies[0].text).not.toContain('JETSPACE_CREATE_AGENT');
       expect(state.native.pendingCreate).toMatchObject({ name: 'Helper', at: 1000, room: ROOM });
       // Plain-text output (no JSON) works the same way.
       const { state: plain } = parentState();
-      expect(applySharedAgentRequests(plain, `Sure.${marker}`, turnOf([item('m1', 'x')]))).toContain('reply exactly: create agent Helper');
+      expect(applySharedAgentRequests(plain, `Sure.${marker}`, turnOf([item('m1', 'x')]))).toContain('reply exactly:\n\n`create agent Helper`');
       expect(plain.native.pendingCreate.room).toBe(ROOM);
     });
 
@@ -455,7 +507,7 @@ describe('agent creation from a native Windows agent', () => {
       sharedRuntime(state, bridge, sharing, { invoke, fetchImpl: async () => { throw new Error('offline'); } });
       state.shared = { pending: { batch: batch(['m1']) } };
       const first = JSON.parse(await options.invoke({ runConfig: {} }, invocation([item('m1', 'spawn an agent')]), ROOM, new AbortController().signal));
-      expect(first.replies[0].text).toContain('reply exactly: create agent Helper');
+      expect(first.replies[0].text).toContain('reply exactly:\n\n`create agent Helper`');
       expect(state.native.pendingCreate.room).toBe(ROOM);
       state.shared = { pending: { batch: batch(['m2']) } };
       const second = JSON.parse(await options.invoke({ runConfig: {} }, invocation([item('m2', 'create agent Helper')]), ROOM, new AbortController().signal));
@@ -471,7 +523,7 @@ describe('agent creation from a native Windows agent', () => {
     const fetchImpl = jest.fn(async url => { throw new Error(`unexpected ${url}`); });
     const invoke = async () => 'Done.\nJETSPACE_CREATE_AGENT {"name":"Helper"}';
     const response = await makeBridge(state, null, { fetchImpl, invoke }).fetch('http://127.0.0.1:8642/v1/chat/completions', { body: JSON.stringify({ messages: [] }), signal: new AbortController().signal });
-    expect((await response.json()).choices[0].message.content).toContain('reply exactly: create agent Helper');
+    expect((await response.json()).choices[0].message.content).toContain('reply exactly:\n\n`create agent Helper`');
     expect(state.native.pendingCreate.name).toBe('Helper');
     expect(fetchImpl).not.toHaveBeenCalled();
   });
@@ -978,7 +1030,7 @@ describe('updating Jetspace from a native Windows agent\'s chat', () => {
   test('the owner\'s request becomes an offer only when this computer is behind; the marker is stripped', async () => {
     const state = ownerState();
     const out = await applyUpdateRequests(state, 'Sure.\nJETSPACE_UPDATE', { check: behind, now: 1000 });
-    expect(out).toContain('Sure.\n\nA Jetspace update is available for this computer. To install it, reply exactly: update jetspace');
+    expect(out).toContain('Sure.\n\nA Jetspace update is available for this computer. To install it, reply exactly:\n\n`update jetspace`');
     expect(out).not.toContain('JETSPACE_UPDATE');
     expect(state.native.pendingUpdate).toEqual({ at: 1000 });
     const fresh = ownerState();
@@ -1007,6 +1059,13 @@ describe('updating Jetspace from a native Windows agent\'s chat', () => {
     expect(takeConfirmedUpdate(state, decodeAs('update jetspace'))).toBe(false);
     state.native.pendingUpdate = { at: Date.now() };
     expect(takeConfirmedUpdate(state, decodeAs(JSON.stringify({ type: 'chatmcpspace.reply.v1', text: 'update jetspace' })))).toBe(true);
+    // The line is shown as code, so a copy that keeps the backticks still confirms; other text around it does not.
+    state.native.pendingUpdate = { at: Date.now() };
+    expect(takeConfirmedUpdate(state, decodeAs(' `update jetspace` '))).toBe(true);
+    state.native.pendingUpdate = { at: Date.now() };
+    expect(takeConfirmedUpdate(state, decodeAs('`update jetspace` now'))).toBe(false);
+    state.native.pendingUpdate = { at: Date.now() };
+    expect(takeConfirmedUpdate(state, decodeAs('``update jetspace``'))).toBe(false);
     // An offer made in a shared room is not confirmed from the private chat.
     state.native.pendingUpdate = { at: Date.now(), room: ROOM };
     expect(takeConfirmedUpdate(state, decodeAs('update jetspace'))).toBe(false);
@@ -1067,7 +1126,7 @@ describe('updating Jetspace from a native Windows agent\'s chat', () => {
     const reply = text => JSON.stringify({ replies: [{ text, audience: { mode: 'all' } }] });
     const state = ownerState();
     const out = JSON.parse(await applySharedUpdateRequests(state, reply('OK.\nJETSPACE_UPDATE'), turnOf([item('m1', 'update yourself')]), { check: behind, now: 5 }));
-    expect(out.replies[0].text).toContain('OK.\n\nA Jetspace update is available for this computer. To install it, the owner should reply exactly: update jetspace');
+    expect(out.replies[0].text).toContain('OK.\n\nA Jetspace update is available for this computer. To install it, the owner should reply exactly:\n\n`update jetspace`');
     expect(state.native.pendingUpdate).toEqual({ at: 5, room: ROOM });
     const guest = ownerState();
     const refused = JSON.parse(await applySharedUpdateRequests(guest, reply('OK.\nJETSPACE_UPDATE'), turnOf([item('m1', 'update yourself', false)]), { check: behind }));
